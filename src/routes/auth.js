@@ -2,12 +2,109 @@ import { Router } from 'express';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import rateLimit from 'express-rate-limit';
 import { db, save, logAudit } from '../data/store.js';
 import { SECRET } from '../config/secret.js';
 import { auth } from '../middleware/auth.js';
-import { buildEmailHtml, sendEmail } from '../services/email.js';
+import {
+  buildEmailHtml,
+  buildLoginOtpEmail,
+  buildPartnerVerificationEmail,
+  buildPasswordResetEmail,
+  buildSignupOtpEmail,
+  classifySmtpError,
+  sendEmail,
+  verifySmtpConnection,
+} from '../services/email.js';
 
 const r = Router();
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const OTP_COOLDOWN_MS = 45 * 1000;
+
+const otpRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many OTP requests from this IP. Please wait 15 minutes and try again.' },
+});
+
+const otpKey = (purpose, email) => `${purpose}:${email}`;
+
+const hashOtp = (email, purpose, code) =>
+  crypto
+    .createHmac('sha256', SECRET)
+    .update(`${email}|${purpose}|${String(code).trim()}`)
+    .digest('hex');
+
+function issueOtpRecord(email, purpose, ttlMs = 10 * 60 * 1000) {
+  if (!db.otps || typeof db.otps !== 'object') db.otps = {};
+  const key = otpKey(purpose, email);
+  const existing = db.otps[key];
+  if (existing && !existing.used && existing.lastSentAt) {
+    const elapsed = Date.now() - existing.lastSentAt;
+    if (elapsed < OTP_COOLDOWN_MS) {
+      const waitSec = Math.ceil((OTP_COOLDOWN_MS - elapsed) / 1000);
+      const err = new Error(`Please wait ${waitSec}s before requesting another OTP.`);
+      err.status = 429;
+      err.retryAfterSeconds = waitSec;
+      throw err;
+    }
+  }
+  const code = String(crypto.randomInt(100000, 999999));
+  const now = Date.now();
+  db.otps[key] = {
+    codeHash: hashOtp(email, purpose, code),
+    purpose,
+    expiresAt: now + ttlMs,
+    createdAt: now,
+    lastSentAt: now,
+    used: false,
+    attempts: 0,
+  };
+  save();
+  return code;
+}
+
+function rollbackOtpRecord(email, purpose) {
+  if (db.otps) {
+    delete db.otps[otpKey(purpose, email)];
+    save();
+  }
+}
+
+function verifyOtpRecord(email, purpose, code) {
+  const key = otpKey(purpose, email);
+  const entry = db.otps?.[key] || (db.otps?.[email]?.purpose === purpose ? db.otps[email] : null);
+  if (!entry) {
+    return { ok: false, status: 400, message: 'No active OTP found. Please request a new OTP.' };
+  }
+  if (entry.used) {
+    return { ok: false, status: 400, message: 'This OTP has already been used. Please request a new OTP.' };
+  }
+  if (Date.now() > entry.expiresAt) {
+    return { ok: false, status: 400, message: 'OTP has expired. Please request a new OTP.' };
+  }
+  if ((entry.attempts || 0) >= 5) {
+    return { ok: false, status: 429, message: 'Too many incorrect OTP attempts. Please request a new OTP.' };
+  }
+
+  const cleanCode = String(code || '').trim();
+  const valid = entry.codeHash
+    ? entry.codeHash === hashOtp(email, purpose, cleanCode)
+    : entry.code === cleanCode;
+
+  if (!valid) {
+    entry.attempts = (entry.attempts || 0) + 1;
+    save();
+    return { ok: false, status: 400, message: 'Incorrect OTP code. Please check your email and try again.' };
+  }
+
+  entry.used = true;
+  entry.usedAt = Date.now();
+  save();
+  return { ok: true };
+}
 const demo = ['admin', 'vendor', 'delivery', 'customer'].map((role) => ({
   email: role + '@stylezora.demo',
   password: role[0].toUpperCase() + role.slice(1) + '@123',
@@ -77,46 +174,46 @@ r.post('/login', async (req, res, next) => {
   }
 });
 
-r.post('/send-signup-otp', async (req, res, next) => {
+r.get('/smtp-status', async (req, res) => {
+  const status = await verifySmtpConnection();
+  res.status(status.ok ? 200 : status.status || 503).json(status);
+});
+
+r.post('/send-signup-otp', otpRateLimiter, async (req, res, next) => {
+  const name = String(req.body?.name || '').trim().slice(0, 100);
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 10);
   try {
-    const name = String(req.body?.name || '').trim().slice(0, 100);
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 10);
-    if (!name || !/^\S+@\S+\.\S+$/.test(email) || phone.length !== 10) {
+    if (!name || !EMAIL_REGEX.test(email) || phone.length !== 10) {
       return res.status(400).json({ message: 'Provide valid name, email, and 10-digit mobile number' });
     }
     if (db.users.some((x) => x.email === email)) {
       return res.status(409).json({ message: 'Account with this email already exists' });
     }
-    const code = String(crypto.randomInt(100000, 999999));
-    if (!db.otps || typeof db.otps !== 'object') db.otps = {};
-    db.otps[email] = {
-      code,
-      purpose: 'signup',
-      expiresAt: Date.now() + 10 * 60 * 1000,
-    };
-    save();
 
+    const code = issueOtpRecord(email, 'signup', 10 * 60 * 1000);
     const mailRes = await sendEmail({
       to: email,
       subject: `${code} is your StyleZora Account Verification OTP`,
-      type: 'OTP_SIGNUP',
-      code,
-      text: `Hello ${name}, use OTP ${code} to verify your email and create your StyleZora account.`,
-      html: buildEmailHtml({
-        eyebrow: 'EMAIL VERIFICATION',
-        title: 'Verify Your Email Address',
-        subtitle: `Hello ${name},`,
-        code,
-        bodyText: 'Enter this 6-digit OTP on the Create Account page to set your password and complete registration. Valid for 10 minutes.',
-      }),
+      text: `Hello ${name}, use OTP ${code} to verify your email and create your StyleZora account. Valid for 10 minutes.`,
+      html: buildSignupOtpEmail({ name, code, expiresMinutes: 10 }),
     });
 
     res.json({
       message: `Verification OTP sent to ${email}`,
       mode: mailRes.mode,
+      expiresInSeconds: 600,
+      cooldownSeconds: 45,
     });
   } catch (e) {
+    if (e?.status === 429) {
+      return res.status(429).json({ message: e.message, retryAfterSeconds: e.retryAfterSeconds });
+    }
+    rollbackOtpRecord(email, 'signup');
+    const smtpErr = classifySmtpError(e);
+    if (smtpErr.status !== 500) {
+      return res.status(smtpErr.status).json({ message: smtpErr.message, code: smtpErr.code });
+    }
     next(e);
   }
 });
@@ -128,17 +225,18 @@ r.post('/register', async (req, res, next) => {
     const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 10);
     const password = String(req.body?.password || '');
     const code = String(req.body?.code || '').trim();
-    if (!name || !/^\S+@\S+\.\S+$/.test(email) || password.length < 6) {
+    if (!name || !EMAIL_REGEX.test(email) || password.length < 6) {
       return res.status(400).json({ message: 'Provide valid name, email, and 6+ char password' });
-    }
-    const entry = db.otps?.[email];
-    if (!entry || entry.purpose !== 'signup' || entry.code !== code || Date.now() > entry.expiresAt) {
-      return res.status(400).json({ message: 'Invalid or expired email verification OTP' });
     }
     if (db.users.some((x) => x.email === email)) {
       return res.status(409).json({ message: 'Account with this email already exists' });
     }
-    delete db.otps[email];
+
+    const check = verifyOtpRecord(email, 'signup', code);
+    if (!check.ok) {
+      return res.status(check.status).json({ message: check.message });
+    }
+
     const hash = await bcrypt.hash(password, 10);
     const record = { email, name, phone, role: 'customer', hash, verified: true, createdAt: new Date().toISOString() };
     db.users.push(record);
@@ -147,14 +245,13 @@ r.post('/register', async (req, res, next) => {
     sendEmail({
       to: email,
       subject: 'Welcome to StyleZora Privé — Use STYLE20',
-      type: 'WELCOME',
-      code: 'STYLE20',
       text: `Welcome ${name}! Your StyleZora account is ready. Enjoy 20% off your first rental with code STYLE20.`,
       html: buildEmailHtml({
         eyebrow: 'WELCOME TO STYLEZORA',
         title: `Welcome, ${name}!`,
-        subtitle: 'Your StyleZora Privé account is active.',
+        subtitle: 'Your StyleZora Privé account is verified and active.',
         code: 'STYLE20',
+        codeLabel: 'WELCOME OFFER CODE',
         bodyText: 'Use the welcome code above for 20% off your first luxury rental with zero security deposit.',
       }),
     }).catch(() => {});
@@ -162,6 +259,52 @@ r.post('/register', async (req, res, next) => {
     const user = { email, role: 'customer', name, phone };
     res.status(201).json({ user, token: signToken(user) });
   } catch (e) {
+    next(e);
+  }
+});
+
+// Send verification OTP for Vendor / Delivery Partner registration
+r.post('/partner-send-otp', otpRateLimiter, async (req, res, next) => {
+  const role = req.body?.role === 'delivery' ? 'delivery' : req.body?.role === 'vendor' ? 'vendor' : '';
+  const name = String(req.body?.name || '').trim().slice(0, 100);
+  const businessName = String(req.body?.businessName || '').trim().slice(0, 100);
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 10);
+
+  try {
+    if (!role) {
+      return res.status(400).json({ message: 'Partner role must be vendor or delivery' });
+    }
+    if (!name || !EMAIL_REGEX.test(email) || phone.length !== 10) {
+      return res.status(400).json({ message: 'Provide valid name, email, and 10-digit mobile number' });
+    }
+    if (db.users.some((x) => x.email === email)) {
+      return res.status(409).json({ message: 'An account with this email already exists' });
+    }
+
+    const code = issueOtpRecord(email, 'partner', 10 * 60 * 1000);
+    const mailRes = await sendEmail({
+      to: email,
+      subject: `${code} is your StyleZora Partner Verification OTP`,
+      text: `Hello ${name}, use OTP ${code} to verify your ${role} partner email. Valid for 10 minutes.`,
+      html: buildPartnerVerificationEmail({ name, role, businessName, code, expiresMinutes: 10 }),
+    });
+
+    res.json({
+      message: `Partner verification OTP sent to ${email}`,
+      mode: mailRes.mode,
+      expiresInSeconds: 600,
+      cooldownSeconds: 45,
+    });
+  } catch (e) {
+    if (e?.status === 429) {
+      return res.status(429).json({ message: e.message, retryAfterSeconds: e.retryAfterSeconds });
+    }
+    rollbackOtpRecord(email, 'partner');
+    const smtpErr = classifySmtpError(e);
+    if (smtpErr.status !== 500) {
+      return res.status(smtpErr.status).json({ message: smtpErr.message, code: smtpErr.code });
+    }
     next(e);
   }
 });
@@ -179,14 +322,21 @@ r.post('/partner-register', async (req, res, next) => {
     const city = String(req.body?.city || 'New Delhi').trim().slice(0, 80);
     const businessName = String(req.body?.businessName || '').trim().slice(0, 100);
     const password = String(req.body?.password || '');
+    const code = String(req.body?.code || '').trim();
 
-    if (!name || !/^\S+@\S+\.\S+$/.test(email) || phone.length !== 10 || password.length < 6) {
+    if (!name || !EMAIL_REGEX.test(email) || phone.length !== 10 || password.length < 6) {
       return res.status(400).json({
         message: 'Provide valid name, email, 10-digit mobile number, and 6+ char password',
       });
     }
     if (db.users.some((x) => x.email === email)) {
       return res.status(409).json({ message: 'An account with this email already exists' });
+    }
+    if (code) {
+      const check = verifyOtpRecord(email, 'partner', code);
+      if (!check.ok) {
+        return res.status(check.status).json({ message: check.message });
+      }
     }
 
     const hash = await bcrypt.hash(password, 10);
@@ -237,41 +387,35 @@ r.post('/partner-register', async (req, res, next) => {
 });
 
 // Send 6-digit OTP to email for passwordless login
-r.post('/send-otp', async (req, res, next) => {
+r.post('/send-otp', otpRateLimiter, async (req, res, next) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
   try {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    if (!/^\S+@\S+\.\S+$/.test(email)) {
+    if (!EMAIL_REGEX.test(email)) {
       return res.status(400).json({ message: 'Enter a valid email address' });
     }
-    const code = String(crypto.randomInt(100000, 999999));
-    if (!db.otps || typeof db.otps !== 'object') db.otps = {};
-    db.otps[email] = {
-      code,
-      purpose: 'login',
-      expiresAt: Date.now() + 10 * 60 * 1000,
-    };
-    save();
-
+    const code = issueOtpRecord(email, 'login', 10 * 60 * 1000);
     const mailRes = await sendEmail({
       to: email,
       subject: `${code} is your StyleZora Login OTP`,
-      type: 'OTP_LOGIN',
-      code,
       text: `Use OTP ${code} to sign in to StyleZora. Valid for 10 minutes.`,
-      html: buildEmailHtml({
-        eyebrow: 'ONE-TIME LOGIN CODE',
-        title: 'Your StyleZora Sign-In OTP',
-        subtitle: `Login request for ${email}`,
-        code,
-        bodyText: 'Enter this 6-digit verification code on the login page. It expires in 10 minutes.',
-      }),
+      html: buildLoginOtpEmail({ email, code, expiresMinutes: 10 }),
     });
 
     res.json({
       message: `6-digit OTP sent to ${email}`,
       mode: mailRes.mode,
+      expiresInSeconds: 600,
+      cooldownSeconds: 45,
     });
   } catch (e) {
+    if (e?.status === 429) {
+      return res.status(429).json({ message: e.message, retryAfterSeconds: e.retryAfterSeconds });
+    }
+    rollbackOtpRecord(email, 'login');
+    const smtpErr = classifySmtpError(e);
+    if (smtpErr.status !== 500) {
+      return res.status(smtpErr.status).json({ message: smtpErr.message, code: smtpErr.code });
+    }
     next(e);
   }
 });
@@ -280,11 +424,13 @@ r.post('/send-otp', async (req, res, next) => {
 r.post('/verify-otp', (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const code = String(req.body?.code || '').trim();
-  const entry = db.otps?.[email];
-  if (!entry || entry.purpose !== 'login' || entry.code !== code || Date.now() > entry.expiresAt) {
-    return res.status(400).json({ message: 'Invalid or expired OTP code' });
+  if (!EMAIL_REGEX.test(email)) {
+    return res.status(400).json({ message: 'Enter a valid email address' });
   }
-  delete db.otps[email];
+  const check = verifyOtpRecord(email, 'login', code);
+  if (!check.ok) {
+    return res.status(check.status).json({ message: check.message });
+  }
 
   let u = db.users.find((x) => x.email === email);
   if (!u) {
@@ -294,9 +440,12 @@ r.post('/verify-otp', (req, res) => {
       email,
       phone: '',
       role: 'customer',
+      verified: true,
       createdAt: new Date().toISOString(),
     };
     db.users.push(u);
+  } else {
+    u.verified = true;
   }
   save();
 
@@ -310,41 +459,35 @@ r.post('/verify-otp', (req, res) => {
 });
 
 // Forgot password: send 6-digit reset code to email
-r.post('/forgot-password', async (req, res, next) => {
+r.post('/forgot-password', otpRateLimiter, async (req, res, next) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
   try {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    if (!/^\S+@\S+\.\S+$/.test(email)) {
+    if (!EMAIL_REGEX.test(email)) {
       return res.status(400).json({ message: 'Enter a valid email address' });
     }
-    const code = String(crypto.randomInt(100000, 999999));
-    if (!db.otps || typeof db.otps !== 'object') db.otps = {};
-    db.otps[email] = {
-      code,
-      purpose: 'reset',
-      expiresAt: Date.now() + 15 * 60 * 1000,
-    };
-    save();
-
+    const code = issueOtpRecord(email, 'reset', 15 * 60 * 1000);
     const mailRes = await sendEmail({
       to: email,
       subject: `${code} — StyleZora Password Reset Code`,
-      type: 'PASSWORD_RESET',
-      code,
       text: `Use reset code ${code} to set a new password for your StyleZora account. Valid for 15 minutes.`,
-      html: buildEmailHtml({
-        eyebrow: 'PASSWORD RESET',
-        title: 'Reset Your Password',
-        subtitle: `Password reset requested for ${email}`,
-        code,
-        bodyText: 'Enter this 6-digit code along with your new password on the StyleZora login page. Valid for 15 minutes.',
-      }),
+      html: buildPasswordResetEmail({ email, code, expiresMinutes: 15 }),
     });
 
     res.json({
       message: `Password reset code sent to ${email}`,
       mode: mailRes.mode,
+      expiresInSeconds: 900,
+      cooldownSeconds: 45,
     });
   } catch (e) {
+    if (e?.status === 429) {
+      return res.status(429).json({ message: e.message, retryAfterSeconds: e.retryAfterSeconds });
+    }
+    rollbackOtpRecord(email, 'reset');
+    const smtpErr = classifySmtpError(e);
+    if (smtpErr.status !== 500) {
+      return res.status(smtpErr.status).json({ message: smtpErr.message, code: smtpErr.code });
+    }
     next(e);
   }
 });
@@ -355,14 +498,16 @@ r.post('/reset-password', async (req, res, next) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const code = String(req.body?.code || '').trim();
     const newPassword = String(req.body?.newPassword || '');
+    if (!EMAIL_REGEX.test(email)) {
+      return res.status(400).json({ message: 'Enter a valid email address' });
+    }
     if (newPassword.length < 6) {
       return res.status(400).json({ message: 'New password must be at least 6 characters' });
     }
-    const entry = db.otps?.[email];
-    if (!entry || entry.purpose !== 'reset' || entry.code !== code || Date.now() > entry.expiresAt) {
-      return res.status(400).json({ message: 'Invalid or expired reset code' });
+    const check = verifyOtpRecord(email, 'reset', code);
+    if (!check.ok) {
+      return res.status(check.status).json({ message: check.message });
     }
-    delete db.otps[email];
 
     const hash = await bcrypt.hash(newPassword, 10);
     let u = db.users.find((x) => x.email === email);
@@ -413,7 +558,7 @@ r.get('/profile', auth, (req, res) => {
 
 r.put('/profile', auth, (req, res) => {
   const email = req.user.email;
-  const { name, phone, city, bio, avatar, avatarTone, bankAccount, ifsc, upiId, gstin, autoConfirm, expressDispatch, boutiqueZeroDeposit } = req.body || {};
+  const { name, phone, city, bio, avatar, avatarTone, bankAccount, ifsc, upiId, gstin, autoConfirm, expressDispatch, boutiqueZeroDeposit, pickupAddress, storeTimings, socialHandle, onDuty, vehicleInfo, deliveryZones } = req.body || {};
   if (!db.profiles || typeof db.profiles !== 'object') db.profiles = {};
 
   const existing = db.profiles[email] || {};
@@ -430,6 +575,12 @@ r.put('/profile', auth, (req, res) => {
     ifsc: ifsc !== undefined ? String(ifsc).trim().toUpperCase().slice(0, 20) : existing.ifsc || '',
     upiId: upiId !== undefined ? String(upiId).trim().slice(0, 80) : existing.upiId || '',
     gstin: gstin !== undefined ? String(gstin).trim().toUpperCase().slice(0, 20) : existing.gstin || '',
+    pickupAddress: pickupAddress !== undefined ? String(pickupAddress).trim().slice(0, 200) : existing.pickupAddress || '',
+    storeTimings: storeTimings !== undefined ? String(storeTimings).trim().slice(0, 80) : existing.storeTimings || '',
+    socialHandle: socialHandle !== undefined ? String(socialHandle).trim().slice(0, 100) : existing.socialHandle || '',
+    onDuty: onDuty !== undefined ? Boolean(onDuty) : existing.onDuty !== undefined ? Boolean(existing.onDuty) : true,
+    vehicleInfo: vehicleInfo !== undefined ? String(vehicleInfo).trim().slice(0, 80) : existing.vehicleInfo || '',
+    deliveryZones: deliveryZones !== undefined ? String(deliveryZones).trim().slice(0, 140) : existing.deliveryZones || '',
     autoConfirm: autoConfirm !== undefined ? Boolean(autoConfirm) : Boolean(existing.autoConfirm),
     expressDispatch: expressDispatch !== undefined ? Boolean(expressDispatch) : existing.expressDispatch !== undefined ? Boolean(existing.expressDispatch) : true,
     boutiqueZeroDeposit: boutiqueZeroDeposit !== undefined ? Boolean(boutiqueZeroDeposit) : existing.boutiqueZeroDeposit !== undefined ? Boolean(existing.boutiqueZeroDeposit) : true,
@@ -465,10 +616,12 @@ r.post('/change-password', auth, async (req, res, next) => {
     }
     const user = (db.users || []).find((u) => u.email === req.user.email);
     if (!user) return res.status(404).json({ message: 'Account not found' });
-    const match = await bcrypt.compare(String(currentPassword), user.passwordHash);
+    const storedHash = user.hash || user.passwordHash;
+    const match = storedHash ? await bcrypt.compare(String(currentPassword), storedHash) : false;
     if (!match) return res.status(401).json({ message: 'Current password is incorrect' });
 
-    user.passwordHash = await bcrypt.hash(String(newPassword), 10);
+    user.hash = await bcrypt.hash(String(newPassword), 10);
+    user.passwordHash = user.hash;
     logAudit(req.user, 'PASSWORD_CHANGED', req.user.email, 'Password updated via portal');
     save();
     res.json({ ok: true, message: 'Password updated securely!' });

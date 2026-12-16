@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { ensureMarketplaceIndexes } from '../models/index.js';
 
 const StoreSchema = new mongoose.Schema(
   {
@@ -21,14 +22,22 @@ const COLLECTION_KEYS = [
   ['banners', 'banners'],
   ['settlements', 'settlements'],
   ['transactions', 'transactions'],
+  ['paymentOrders', 'paymentorders'],
   ['tickets', 'tickets'],
   ['damageReports', 'damagereports'],
   ['partnerListings', 'partnerlistings'],
   ['reviews', 'reviews'],
   ['auditLogs', 'auditlogs'],
+  ['inventoryReservations', 'inventoryreservations'],
+  ['rentals', 'rentals'],
+  ['returnInspections', 'returninspections'],
+  ['deliveryAssignments', 'deliveryassignments'],
+  ['refunds', 'refunds'],
+  ['notifications', 'notifications'],
+  ['disputes', 'disputes'],
 ];
 
-const CONFIG_KEYS = ['settings', 'permissions', 'profiles', 'emails', 'otps'];
+const CONFIG_KEYS = ['settings', 'permissions', 'profiles', 'emails', 'otps', 'rentalPolicy'];
 
 let mongoReady = false;
 let syncQueue = Promise.resolve();
@@ -105,6 +114,7 @@ export async function connectMongoStore(dbRef) {
       console.log('MongoDB connected & seeded all StyleZora collections');
     }
 
+    await ensureMarketplaceIndexes();
     return true;
   } catch (err) {
     mongoReady = false;

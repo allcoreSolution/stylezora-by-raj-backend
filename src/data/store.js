@@ -56,6 +56,7 @@ if (!Array.isArray(db.coupons)) db.coupons = [...initialCoupons];
 if (!Array.isArray(db.banners)) db.banners = [...initialBanners];
 if (!Array.isArray(db.damageReports)) db.damageReports = [...initialDamageReports];
 if (!Array.isArray(db.settlements)) db.settlements = [...initialSettlements];
+if (!Array.isArray(db.paymentOrders)) db.paymentOrders = [];
 if (!Array.isArray(db.transactions) || db.transactions.length === 0) {
   const rate = Number(db.settings?.commissionRate || 30) / 100;
   db.transactions = (db.bookings || []).map((b, idx) => {
@@ -116,6 +117,25 @@ if (!Array.isArray(db.reviews) || db.reviews.length === 0) {
 }
 if (!Array.isArray(db.emails)) db.emails = [];
 if (!db.otps || typeof db.otps !== 'object') db.otps = {};
+if (!Array.isArray(db.inventoryReservations)) db.inventoryReservations = [];
+if (!Array.isArray(db.rentals)) db.rentals = [];
+if (!Array.isArray(db.returnInspections)) db.returnInspections = [];
+if (!Array.isArray(db.deliveryAssignments)) db.deliveryAssignments = [];
+if (!Array.isArray(db.refunds)) db.refunds = [];
+if (!Array.isArray(db.notifications)) db.notifications = [];
+if (!Array.isArray(db.disputes)) db.disputes = [];
+if (!db.rentalPolicy || typeof db.rentalPolicy !== 'object') {
+  db.rentalPolicy = {
+    gracePeriodHours: 6,
+    lateFeePercentPerDay: 25,
+    freeCancelHoursBeforeStart: 48,
+    lateCancelFeePercent: 20,
+    disputeWindowHours: 48,
+    deliveryFee: 0,
+    taxRatePercent: 0,
+    settlementHoldHoursAfterCompletion: 24,
+  };
+}
 
 export const save = () => {
   fs.writeFileSync(FILE, JSON.stringify(db, null, 2));

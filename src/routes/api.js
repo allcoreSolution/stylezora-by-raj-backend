@@ -3,15 +3,51 @@ import crypto from 'crypto';
 import { db, save, logAudit, products } from '../data/store.js';
 import { auth } from '../middleware/auth.js';
 import { sendEmail } from '../services/email.js';
+import { computeBookingPricing } from './payments.js';
+import {
+  computeEndDate,
+  findCatalogProduct,
+  getAvailabilityForRange,
+  getAvailabilityCalendar,
+  reserveInventoryForBooking,
+  confirmInventoryReservation,
+  releaseInventoryForBooking,
+  adjustProductConditionStock,
+} from '../services/inventory.js';
+import {
+  CANONICAL_STATUSES,
+  ROLE_ALLOWED_STATUSES,
+  assertTransitionAllowed,
+  normalizeStatus,
+} from '../services/bookingLifecycle.js';
+import { createNotification, notifyBookingParticipants } from '../services/notifications.js';
+import { evaluateRentalLifecycle, quoteRentalExtension } from '../services/rentals.js';
 
 const r = Router();
 
-const NEXT = {
-  admin: ['confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled'],
-  vendor: ['confirmed', 'preparing', 'cancelled'],
-  delivery: ['out_for_delivery', 'delivered'],
-  customer: [],
-};
+export const BOOKING_STATUSES = [
+  ...CANONICAL_STATUSES,
+  'Pending Payment',
+  'Advance Paid',
+  'Booking Confirmed',
+  'Inspection Pending',
+  'Inspection Completed',
+  'Awaiting Customer Confirmation',
+  'Awaiting Final Payment',
+  'Ready for Pickup',
+  'Assigned for Delivery',
+  'Out for Delivery',
+  'Delivered',
+  'Rental Active',
+  'Return Requested',
+  'Return Inspection',
+  'Completed',
+  'Cancelled',
+  'Refund Pending',
+  'Refunded',
+];
+
+const NEXT = ROLE_ALLOWED_STATUSES;
 
 const isVendorProduct = (p, email) =>
   p?.vendorEmail === email || p?.addedBy === email;
@@ -30,15 +66,39 @@ const visible = (u) => {
   }
   if (u.role === 'delivery') {
     return db.bookings.filter((b) =>
-      ['preparing', 'out_for_delivery', 'delivered'].includes(b.status)
+      [
+        'READY_FOR_PICKUP',
+        'PICKED_UP',
+        'OUT_FOR_DELIVERY',
+        'DELIVERED',
+        'RENTAL_ACTIVE',
+        'RETURN_REQUESTED',
+        'RETURN_PICKUP_SCHEDULED',
+        'RETURN_PICKED_UP',
+        'INSPECTION_PENDING',
+        'COMPLETED',
+        'Ready for Pickup',
+        'Assigned for Delivery',
+        'Out for Delivery',
+        'Delivered',
+        'Rental Active',
+        'Return Requested',
+        'Return Inspection',
+        'Completed',
+        'preparing',
+        'out_for_delivery',
+        'delivered',
+      ].includes(b.status)
     );
   }
   if (u.role === 'vendor') {
-    const ownedIds = new Set(visibleProducts(u).map((p) => p.id));
-    return db.bookings.filter((b) =>
-      (b.items || []).some(
-        (item) => ownedIds.has(item.id) || isVendorProduct(item, u.email)
-      )
+    const ownedIds = new Set(visibleProducts(u).map((p) => String(p.id)));
+    return db.bookings.filter(
+      (b) =>
+        b.vendorEmail === u.email ||
+        (b.items || []).some(
+          (item) => ownedIds.has(String(item.id)) || isVendorProduct(item, u.email)
+        )
     );
   }
   return db.bookings;
@@ -47,9 +107,18 @@ const visible = (u) => {
 // Public products list
 r.get('/products', (req, res) => res.json(db.products || products));
 
-// Create booking
+// Create booking (Self-Service or Partner-Assisted, starts in Pending Payment until 20% Advance is verified)
 r.post('/bookings', (req, res) => {
-  const { items, customer: c = {}, paymentMethod, deliverySlot, occasionNote } = req.body || {};
+  const {
+    items,
+    customer: c = {},
+    paymentMethod,
+    deliverySlot,
+    occasionNote,
+    promo = '',
+    bookingSource = 'self_service',
+    assistedBy = '',
+  } = req.body || {};
   const f = (k) => String(c[k] || '').trim().slice(0, 200);
   const customer = Object.fromEntries(
     ['name', 'email', 'phone', 'pin', 'address', 'city', 'state'].map((k) => [k, f(k)])
@@ -67,62 +136,181 @@ r.post('/bookings', (req, res) => {
 
   const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const productList = db.products || products;
+  const computeEndDate = (start, rentalStr) => {
+    const daysMatch = String(rentalStr || '3 days').match(/(\d+)/);
+    const days = daysMatch ? Math.max(1, Number(daysMatch[1])) : 3;
+    const d = new Date(start);
+    if (Number.isNaN(d.getTime())) return start;
+    d.setDate(d.getDate() + days);
+    return d.toISOString().slice(0, 10);
+  };
+
   const list = (Array.isArray(items) ? items : []).map((i) => {
-    const p = productList.find((x) => x.id === i.id);
+    const found =
+      productList.find((x) => String(x.id) === String(i.id)) ||
+      productList.find(
+        (x) => i.name && String(x.name || '').toLowerCase() === String(i.name).trim().toLowerCase()
+      );
+    const p =
+      found ||
+      (i.name && Number(i.price) > 0
+        ? {
+            id: String(i.id || i.name),
+            name: String(i.name).trim().slice(0, 140),
+            price: Number(i.price),
+            deposit: Math.max(0, Number(i.deposit || 0)),
+            image: String(i.image || ''),
+            vendorEmail: String(i.vendorEmail || ''),
+            addedBy: String(i.addedBy || ''),
+            stock: 5,
+          }
+        : null);
     const qty = Number(i.qty || 1);
-    return p && Number.isInteger(qty) && qty > 0 && qty <= 5 && i.startDate >= today
-      ? {
-          ...p,
-          qty,
-          size: String(i.size || ''),
-          rental: String(i.rental || '3 days'),
-          startDate: i.startDate,
-        }
-      : null;
+    const startDate = String(i.startDate || today).slice(0, 10);
+    if (!p || !Number.isInteger(qty) || qty <= 0 || qty > 5 || startDate < today) {
+      return null;
+    }
+    const rental = String(i.rental || '3 days');
+    const endDate = i.endDate && i.endDate >= startDate ? String(i.endDate) : computeEndDate(startDate, rental);
+    return {
+      ...p,
+      qty,
+      size: String(i.size || ''),
+      rental,
+      startDate,
+      endDate,
+    };
   });
 
   if (!list.length || list.includes(null)) {
-    return res.status(400).json({ message: 'Check bag items and delivery dates' });
+    return res.status(400).json({ message: 'Please select a valid future delivery date (today or later) and quantity (1–5) for your bag items.' });
   }
 
-  const b = {
-    id: 'SZ-' + crypto.randomBytes(4).toString('hex').toUpperCase(),
-    items: list,
-    customer,
-    total: list.reduce((s, i) => s + i.price * i.qty, 0),
-    paymentMethod: String(paymentMethod || 'UPI / QR / Net Banking'),
-    deliverySlot: String(deliverySlot || 'Morning (9 AM – 1 PM)'),
-    occasionNote: String(occasionNote || ''),
-    status: 'pending',
-    createdAt: new Date().toISOString(),
-  };
+  // Group items by vendorEmail for Multi-Vendor Order Splitting
+  const vendorGroups = new Map();
+  for (const item of list) {
+    const vEmail = String(item.vendorEmail || item.addedBy || 'vendor@stylezora.demo').toLowerCase();
+    if (!vendorGroups.has(vEmail)) vendorGroups.set(vEmail, []);
+    vendorGroups.get(vEmail).push(item);
+  }
 
-  db.bookings.unshift(b);
-  const rate = Number(db.settings?.commissionRate || 30) / 100;
-  const comm = Math.round(b.total * rate);
-  const isCod = String(b.paymentMethod || '').toLowerCase().includes('cash') || String(b.paymentMethod || '').toLowerCase().includes('cod');
-  if (!Array.isArray(db.transactions)) db.transactions = [];
-  db.transactions.unshift({
-    id: 'TXN-' + Math.floor(1000 + Math.random() * 9000),
-    bookingId: b.id,
-    customer: customer.name,
-    customerEmail: customer.email,
-    method: b.paymentMethod,
-    amount: b.total,
-    commission: comm,
-    netPayout: Math.max(0, b.total - comm),
-    status: isCod ? 'COD Pending' : 'Paid',
-    createdAt: b.createdAt,
+  const now = new Date().toISOString();
+  const source = bookingSource === 'partner_assisted' ? 'partner_assisted' : 'self_service';
+  const orderGroupId = vendorGroups.size > 1 ? 'GRP-' + crypto.randomBytes(3).toString('hex').toUpperCase() : '';
+  const createdBookings = [];
+
+  try {
+    for (const [vEmail, vItems] of vendorGroups.entries()) {
+      const bId = 'SZ-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+      reserveInventoryForBooking({ id: bId, items: vItems }, 'HELD');
+      const pricing = computeBookingPricing(vItems, promo);
+      const b = {
+        id: bId,
+        orderGroupId: orderGroupId || undefined,
+        vendorEmail: vEmail,
+        items: vItems,
+        customer,
+        total: pricing.totalPayable,
+        pricing,
+        paymentSummary: {
+          advanceAmount: pricing.advanceAmount,
+          advanceStatus: 'Pending',
+          remainingAmount: pricing.remainingAmount,
+          finalStatus: 'Pending',
+          securityDeposit: pricing.securityDeposit,
+          depositStatus: pricing.securityDeposit > 0 ? 'Pending' : 'Not Required',
+          refundAmount: 0,
+          depositRefundAmount: 0,
+        },
+        inspection: {
+          status: 'Not Scheduled',
+          scheduledDate: '',
+          scheduledTime: '',
+          notes: '',
+          history: [],
+        },
+        bookingSource: source,
+        assistedBy: source === 'partner_assisted' ? String(assistedBy || 'StyleZora Partner') : '',
+        paymentMethod: String(paymentMethod || 'UPI / QR / Card (20% Advance)'),
+        deliverySlot: String(deliverySlot || 'Morning (9 AM – 1 PM)'),
+        occasionNote: String(occasionNote || ''),
+        deliveryOtp: String(Math.floor(1000 + Math.random() * 9000)),
+        returnOtp: String(Math.floor(1000 + Math.random() * 9000)),
+        deliveryStatus: 'PENDING',
+        returnStatus: 'NONE',
+        paymentStatus: 'INITIATED',
+        status: 'PENDING_PAYMENT',
+        timeline: [
+          {
+            status: 'PENDING_PAYMENT',
+            at: now,
+            by: source === 'partner_assisted' ? String(assistedBy || 'Partner') : customer.name,
+            note: `Booking created (${source === 'partner_assisted' ? 'Partner-Assisted' : 'Self-Service'}). Payment initiated.`,
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      createdBookings.push(b);
+    }
+  } catch (err) {
+    createdBookings.forEach((cb) => releaseInventoryForBooking(cb.id, 'Group creation rollback'));
+    return res.status(err.status || 409).json({ message: err.message });
+  }
+
+  createdBookings.forEach((b) => {
+    db.bookings.unshift(b);
+    logAudit({ email: customer.email, role: 'customer' }, 'BOOKING_CREATED', b.id, `Total ₹${b.total} (${source})`);
   });
   save();
 
-  sendEmail({
-    to: customer.email,
-    subject: 'STYLEZORA booking ' + b.id,
-    text: `We received your booking ${b.id}. Total ₹${b.total}.`,
-  }).catch((e) => console.error('Email failed:', e.message));
+  const primary = createdBookings[0];
+  res.status(201).json(
+    createdBookings.length > 1
+      ? { ...primary, bookings: createdBookings, orderGroupId }
+      : primary
+  );
+});
 
-  res.status(201).json(b);
+// Confirm Cash on Delivery Booking (COD Rules: bookingStatus=CONFIRMED, paymentStatus=PENDING, no QR)
+r.post('/bookings/:id/confirm-cod', (req, res) => {
+  const b = (db.bookings || []).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const targets = b.orderGroupId
+    ? (db.bookings || []).filter((x) => x.orderGroupId === b.orderGroupId)
+    : [b];
+
+  const now = new Date().toISOString();
+  for (const tb of targets) {
+    const pricing = tb.pricing || computeBookingPricing(tb.items);
+    tb.pricing = pricing;
+    tb.paymentMethod = 'COD';
+    tb.paymentStatus = 'PENDING';
+    tb.codAmount = pricing.totalPayable + pricing.securityDeposit;
+    tb.status = 'CONFIRMED';
+    if (!tb.paymentSummary) tb.paymentSummary = {};
+    tb.paymentSummary.advanceStatus = 'COD Pending';
+    tb.paymentSummary.finalStatus = 'Due at Delivery';
+    tb.updatedAt = now;
+    if (!Array.isArray(tb.timeline)) tb.timeline = [];
+    tb.timeline.push({
+      status: 'CONFIRMED',
+      at: now,
+      by: tb.customer?.name || 'Customer',
+      note: `COD booking confirmed. ₹${tb.codAmount} payable at delivery (paymentStatus: PENDING).`,
+    });
+    confirmInventoryReservation(tb.id);
+    notifyBookingParticipants(tb, {
+      type: 'COD_CONFIRMED',
+      title: `COD Booking Confirmed: ${tb.id}`,
+      customerMsg: `Your COD booking ${tb.id} is confirmed! Pay ₹${tb.codAmount} at delivery.`,
+      vendorMsg: `New COD booking ${tb.id} confirmed for ₹${tb.codAmount}.`,
+    });
+    logAudit({ email: tb.customer?.email || 'customer', role: 'customer' }, 'COD_BOOKING_CONFIRMED', tb.id, `COD ₹${tb.codAmount}`);
+  }
+  save();
+  res.json(targets.length > 1 ? { ...targets[0], bookings: targets, orderGroupId: b.orderGroupId } : targets[0]);
 });
 
 // Order tracking (Live API)
@@ -132,7 +320,8 @@ r.get('/track/:id', (req, res) => {
   const reqPhone = normPhone(req.query.phone);
   const b = (db.bookings || []).find(
     (x) =>
-      String(x.id || '').toUpperCase() === reqId &&
+      (String(x.id || '').toUpperCase() === reqId ||
+        (x.orderGroupId && String(x.orderGroupId).toUpperCase() === reqId)) &&
       normPhone(x.customer?.phone) === reqPhone
   );
   if (!b) {
@@ -145,8 +334,25 @@ r.get('/track/:id', (req, res) => {
     (ret) => String(ret.bookingId || '').toUpperCase() === reqId
   );
 
+  const groupOrders = b.orderGroupId
+    ? (db.bookings || [])
+        .filter((x) => x.orderGroupId === b.orderGroupId)
+        .map((x) => ({
+          id: x.id,
+          vendorEmail: x.vendorEmail || x.items?.[0]?.vendorEmail || 'vendor@stylezora.demo',
+          status: x.status,
+          deliveryStatus: x.deliveryStatus || 'PENDING',
+          returnStatus: x.returnStatus || 'NONE',
+          deliveryOtp: x.deliveryOtp || null,
+          total: x.total,
+          items: (x.items || []).map((i) => ({ id: i.id, name: i.name, size: i.size, rental: i.rental, startDate: i.startDate, endDate: i.endDate, price: i.price, qty: i.qty })),
+        }))
+    : [];
+
   res.json({
     id: b.id,
+    orderGroupId: b.orderGroupId || null,
+    groupOrders,
     status: b.status,
     total: b.total,
     createdAt: b.createdAt,
@@ -170,6 +376,7 @@ r.get('/track/:id', (req, res) => {
       qty: i.qty || 1,
     })),
     returnStatus: returnInfo?.status || null,
+    deliveryOtp: b.deliveryOtp || null,
   });
 });
 
@@ -195,10 +402,23 @@ r.get('/portal', auth, (req, res) => {
         )
       : db.settlements || [];
 
+  const enrichedBookings = rows.map((b) => {
+    const firstVendorEmail = b.items?.[0]?.vendorEmail || b.items?.[0]?.addedBy || '';
+    const vProfile = firstVendorEmail ? db.profiles?.[firstVendorEmail] : null;
+    const vRecord = (db.vendors || []).find((v) => v.email === firstVendorEmail);
+    const pickupAddress =
+      vProfile?.address ||
+      vProfile?.city ||
+      vRecord?.city ||
+      'StyleZora Boutique Hub, Mumbai';
+    return { ...b, pickupAddress };
+  });
+
   res.json({
-    bookings: rows,
+    bookings: enrichedBookings,
     products: currentProducts,
     actions: NEXT[req.user.role] || [],
+    bookingStatuses: BOOKING_STATUSES,
     users: userList,
     returns: req.user.role === 'customer'
       ? (db.returns || []).filter(r => r.customerEmail === req.user.email)
@@ -214,6 +434,10 @@ r.get('/portal', auth, (req, res) => {
       req.user.role === 'vendor' || req.user.role === 'delivery'
         ? (db.transactions || []).filter((tx) => rows.some((b) => b.id === tx.bookingId))
         : db.transactions || [],
+    paymentOrders:
+      req.user.role === 'admin'
+        ? db.paymentOrders || []
+        : (db.paymentOrders || []).filter((po) => rows.some((b) => b.id === po.bookingId)),
     tickets: db.tickets || [],
     reviews:
       req.user.role === 'vendor'
@@ -222,7 +446,27 @@ r.get('/portal', auth, (req, res) => {
           )
         : db.reviews || [],
     settings: db.settings || {},
+    rentalPolicy: db.rentalPolicy || {},
     permissions: db.permissions || {},
+    rentals:
+      req.user.role === 'admin'
+        ? db.rentals || []
+        : (db.rentals || []).filter((rn) => rows.some((b) => b.id === rn.bookingId)),
+    deliveryAssignments:
+      req.user.role === 'admin'
+        ? db.deliveryAssignments || []
+        : (db.deliveryAssignments || []).filter((da) => rows.some((b) => b.id === da.bookingId)),
+    refunds:
+      req.user.role === 'admin'
+        ? db.refunds || []
+        : (db.refunds || []).filter((rf) => rows.some((b) => b.id === rf.bookingId)),
+    disputes:
+      req.user.role === 'admin'
+        ? db.disputes || []
+        : (db.disputes || []).filter((dp) => rows.some((b) => b.id === dp.bookingId)),
+    notifications: (db.notifications || []).filter(
+      (n) => n.recipientEmail === req.user.email || (req.user.role === 'admin' && n.recipientRole === 'admin')
+    ),
     profile: db.profiles?.[req.user.email] || null,
     auditLogs: req.user.role === 'admin' ? (db.auditLogs || []) : [],
   });
@@ -231,16 +475,719 @@ r.get('/portal', auth, (req, res) => {
 // Update Booking Status
 r.patch('/bookings/:id/status', auth, (req, res) => {
   const b = visible(req.user).find((x) => x.id === req.params.id);
-  const s = req.body?.status;
+  const { status: s, deliveryOtp, podNote, podPhoto } = req.body || {};
   if (!b) return res.status(404).json({ message: 'Booking not found' });
-  if (!NEXT[req.user.role]?.includes(s)) {
-    return res.status(403).json({ message: 'Your role cannot set this status' });
+  const guard = assertTransitionAllowed(req.user.role, b.status, s);
+  if (!guard.ok) {
+    return res.status(guard.status).json({ message: guard.message });
+  }
+  const normNext = normalizeStatus(s);
+  const isDeliveredStatus = normNext === 'DELIVERED';
+  if (isDeliveredStatus && b.deliveryOtp && String(deliveryOtp || '').trim() !== String(b.deliveryOtp)) {
+    return res.status(400).json({ message: 'Delivery OTP required! Ask customer for the 4-digit Delivery OTP.' });
   }
   const prev = b.status;
   b.status = s;
+  const now = new Date().toISOString();
+  b.updatedAt = now;
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  b.timeline.push({
+    status: s,
+    at: now,
+    by: req.user.name || req.user.email,
+    note: podNote ? String(podNote).trim().slice(0, 200) : `Status updated from ${prev} to ${s}`,
+  });
+
+  if (normNext === 'READY_FOR_PICKUP') {
+    b.deliveryStatus = 'READY_FOR_PICKUP';
+    if (!Array.isArray(db.deliveryAssignments)) db.deliveryAssignments = [];
+    if (!db.deliveryAssignments.some((da) => da.bookingId === b.id && da.taskType === 'FORWARD_DELIVERY')) {
+      db.deliveryAssignments.unshift({
+        id: 'DLV-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+        bookingId: b.id,
+        taskType: 'FORWARD_DELIVERY',
+        deliveryPartnerEmail: 'delivery@stylezora.demo',
+        vendorEmail: b.vendorEmail || b.items?.[0]?.vendorEmail || 'vendor@stylezora.demo',
+        customerEmail: b.customer?.email || '',
+        pickupAddress: b.pickupAddress || 'StyleZora Boutique Hub',
+        dropAddress: `${b.customer?.address || ''}, ${b.customer?.city || ''} ${b.customer?.pin || ''}`,
+        otpRequired: b.deliveryOtp || '',
+        status: 'ASSIGNED',
+        createdAt: now,
+      });
+    }
+    notifyBookingParticipants(b, {
+      type: 'DELIVERY_ASSIGNED',
+      title: `Ready for Pickup: ${b.id}`,
+      deliveryMsg: `New forward delivery pickup ready for booking ${b.id}.`,
+      customerMsg: `Your outfit for ${b.id} is packed and ready for courier pickup.`,
+    });
+  }
+  if (normNext === 'PICKED_UP') {
+    b.deliveryStatus = 'PICKED_UP';
+    const da = (db.deliveryAssignments || []).find((x) => x.bookingId === b.id && x.taskType === 'FORWARD_DELIVERY');
+    if (da) da.status = 'PICKED_UP';
+  }
+  if (normNext === 'OUT_FOR_DELIVERY') {
+    b.deliveryStatus = 'OUT_FOR_DELIVERY';
+    const da = (db.deliveryAssignments || []).find((x) => x.bookingId === b.id && x.taskType === 'FORWARD_DELIVERY');
+    if (da) da.status = 'OUT_FOR_DELIVERY';
+    notifyBookingParticipants(b, {
+      type: 'OUT_FOR_DELIVERY',
+      title: `Out for Delivery: ${b.id}`,
+      customerMsg: `Your booking ${b.id} is out for delivery! Share OTP ${b.deliveryOtp || ''} with the rider.`,
+    });
+  }
+  if (isDeliveredStatus) {
+    b.deliveryStatus = 'DELIVERED';
+    b.deliveredAt = now;
+    if (podNote) b.podNote = String(podNote).trim().slice(0, 200);
+    if (podPhoto) b.podPhoto = String(podPhoto);
+    const da = (db.deliveryAssignments || []).find((x) => x.bookingId === b.id && x.taskType === 'FORWARD_DELIVERY');
+    if (da) {
+      da.status = 'COMPLETED';
+      da.otpVerified = true;
+      da.podNote = b.podNote || '';
+      if (podPhoto) da.podPhotos = [String(podPhoto)];
+    }
+    if (!Array.isArray(db.rentals)) db.rentals = [];
+    if (!db.rentals.some((rn) => rn.bookingId === b.id)) {
+      const firstItem = b.items?.[0] || {};
+      db.rentals.unshift({
+        id: 'RNT-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+        bookingId: b.id,
+        customerEmail: b.customer?.email || '',
+        vendorEmail: b.vendorEmail || firstItem.vendorEmail || 'vendor@stylezora.demo',
+        startDate: firstItem.startDate || now.slice(0, 10),
+        endDate: firstItem.endDate || computeEndDate(firstItem.startDate || now.slice(0, 10), firstItem.rental),
+        originalEndDate: firstItem.endDate || computeEndDate(firstItem.startDate || now.slice(0, 10), firstItem.rental),
+        gracePeriodHours: Number(db.rentalPolicy?.gracePeriodHours || 6),
+        lateFeePerDay: Math.round(Number(b.total || 0) * (Number(db.rentalPolicy?.lateFeePercentPerDay || 25) / 100)),
+        lateFeeAccrued: 0,
+        extensionCount: 0,
+        status: 'ACTIVE',
+        activatedAt: now,
+        createdAt: now,
+      });
+    }
+    notifyBookingParticipants(b, {
+      type: 'DELIVERED',
+      title: `Delivered: ${b.id}`,
+      customerMsg: `Order ${b.id} delivered! Your rental period is now active.`,
+      vendorMsg: `Order ${b.id} delivered to customer.`,
+    });
+  }
+  if (normNext === 'COMPLETED') {
+    b.completedAt = now;
+  }
+  if (['CANCELLED', 'REJECTED', 'COMPLETED'].includes(normNext) || ['Refunded'].includes(s)) {
+    releaseInventoryForBooking(b.id, `Booking moved to ${s}`);
+  }
   logAudit(req.user, 'BOOKING_STATUS', b.id, `${prev} -> ${s}`);
   save();
+
+  if (b.customer?.email && ['confirmed', 'Booking Confirmed', 'out_for_delivery', 'Out for Delivery', 'delivered', 'Delivered', 'Ready for Pickup', 'Completed'].includes(s)) {
+    sendEmail({
+      to: b.customer.email,
+      subject: `STYLEZORA Order ${b.id} — ${s.replace(/_/g, ' ').toUpperCase()}`,
+      text: `Hi ${b.customer.name || 'Customer'}, your rental order ${b.id} is now ${s}.${['Out for Delivery', 'out_for_delivery'].includes(s) && b.deliveryOtp ? ` Delivery OTP: ${b.deliveryOtp}` : ''}`,
+    }).catch(() => {});
+  }
+
   res.json(b);
+});
+
+// Product Visit & Inspection (Vendor / Admin)
+r.post('/bookings/:id/inspection', auth, (req, res) => {
+  if (!['vendor', 'admin'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Only vendor or admin can manage inspections' });
+  }
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const { action = 'schedule', scheduledDate = '', scheduledTime = '', notes = '' } = req.body || {};
+  const now = new Date().toISOString();
+  if (!b.inspection) b.inspection = { status: 'Not Scheduled', scheduledDate: '', scheduledTime: '', notes: '', history: [] };
+  if (!Array.isArray(b.inspection.history)) b.inspection.history = [];
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+
+  if (action === 'complete') {
+    b.inspection.status = 'Completed';
+    if (scheduledDate) b.inspection.scheduledDate = String(scheduledDate);
+    if (scheduledTime) b.inspection.scheduledTime = String(scheduledTime);
+    b.inspection.notes = String(notes || b.inspection.notes || 'Product inspected and ready for customer confirmation');
+    b.inspection.completedAt = now;
+    b.inspection.completedBy = req.user.name || req.user.email;
+    b.inspection.history.push({
+      action: 'Inspection Completed',
+      at: now,
+      by: req.user.name || req.user.email,
+      scheduledDate: b.inspection.scheduledDate,
+      scheduledTime: b.inspection.scheduledTime,
+      notes: b.inspection.notes,
+    });
+    b.status = 'Awaiting Customer Confirmation';
+    b.timeline.push({ status: 'Inspection Completed', at: now, by: req.user.name || req.user.email, note: b.inspection.notes });
+    b.timeline.push({ status: 'Awaiting Customer Confirmation', at: now, by: req.user.name || req.user.email, note: 'Waiting for customer to Accept or Reject after inspection.' });
+  } else {
+    b.inspection.status = 'Scheduled';
+    b.inspection.scheduledDate = String(scheduledDate);
+    b.inspection.scheduledTime = String(scheduledTime);
+    b.inspection.notes = String(notes || 'Visit / inspection scheduled');
+    b.inspection.history.push({
+      action: 'Inspection Scheduled',
+      at: now,
+      by: req.user.name || req.user.email,
+      scheduledDate: b.inspection.scheduledDate,
+      scheduledTime: b.inspection.scheduledTime,
+      notes: b.inspection.notes,
+    });
+    b.status = 'Inspection Pending';
+    b.timeline.push({ status: 'Inspection Pending', at: now, by: req.user.name || req.user.email, note: `Scheduled for ${scheduledDate} ${scheduledTime}` });
+  }
+
+  logAudit(req.user, 'BOOKING_INSPECTION', b.id, `${b.inspection.status} — ${b.inspection.notes}`);
+  save();
+  res.json(b);
+});
+
+// Customer Inspection Decision (Accept -> Awaiting Final Payment, Reject -> Refund Pending)
+r.post('/bookings/:id/customer-decision', auth, (req, res) => {
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const { decision, note = '' } = req.body || {};
+  if (!['accept', 'reject'].includes(decision)) {
+    return res.status(400).json({ message: 'Decision must be accept or reject' });
+  }
+
+  const now = new Date().toISOString();
+  if (!b.inspection) b.inspection = { history: [] };
+  if (!Array.isArray(b.inspection.history)) b.inspection.history = [];
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  if (!b.paymentSummary) {
+    const pricing = b.pricing || computeBookingPricing(b.items);
+    b.paymentSummary = {
+      advanceAmount: pricing.advanceAmount,
+      advanceStatus: 'Paid',
+      remainingAmount: pricing.remainingAmount,
+      finalStatus: 'Pending',
+      securityDeposit: pricing.securityDeposit,
+      depositStatus: pricing.securityDeposit > 0 ? 'Pending' : 'Not Required',
+      refundAmount: 0,
+      depositRefundAmount: 0,
+    };
+  }
+
+  if (decision === 'accept') {
+    b.inspection.customerDecision = 'Accepted';
+    b.inspection.history.push({
+      action: 'Customer Accepted',
+      at: now,
+      by: req.user.name || req.user.email,
+      notes: String(note || 'Customer accepted product condition after inspection'),
+    });
+    const finalDue = Number(b.paymentSummary.remainingAmount || 0) + Number(b.paymentSummary.securityDeposit || 0);
+    b.status = finalDue > 0 ? 'Awaiting Final Payment' : 'Ready for Pickup';
+    b.timeline.push({
+      status: b.status,
+      at: now,
+      by: req.user.name || req.user.email,
+      note: finalDue > 0 ? `Customer accepted. Remaining ₹${b.paymentSummary.remainingAmount} + Deposit ₹${b.paymentSummary.securityDeposit} due.` : 'Customer accepted. Ready for pickup.',
+    });
+  } else {
+    b.inspection.customerDecision = 'Rejected';
+    b.inspection.history.push({
+      action: 'Customer Rejected',
+      at: now,
+      by: req.user.name || req.user.email,
+      notes: String(note || 'Customer rejected product after inspection'),
+    });
+    b.status = 'Refund Pending';
+    b.paymentSummary.refundStatus = 'Pending';
+    b.timeline.push({
+      status: 'Refund Pending',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: String(note || 'Inspection rejected by customer. Pending admin refund review.'),
+    });
+  }
+
+  logAudit(req.user, 'INSPECTION_DECISION', b.id, `${decision.toUpperCase()}: ${note || ''}`);
+  save();
+  res.json(b);
+});
+
+// Choose Cash/UPI at Delivery for Remaining 80% + Security Deposit
+r.post('/bookings/:id/cod-final', auth, (req, res) => {
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+  const pricing = b.pricing || computeBookingPricing(b.items);
+  b.pricing = pricing;
+  if (!b.paymentSummary) b.paymentSummary = {};
+  b.paymentSummary.finalStatus = 'Due at Delivery';
+  b.paymentSummary.depositStatus = pricing.securityDeposit > 0 ? 'Due at Delivery' : 'Not Required';
+  b.status = 'Ready for Pickup';
+  const now = new Date().toISOString();
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  b.timeline.push({
+    status: 'Ready for Pickup',
+    at: now,
+    by: req.user.name || req.user.email,
+    note: `Customer selected Cash/UPI at Delivery for Remaining ₹${pricing.remainingAmount} + Deposit ₹${pricing.securityDeposit}.`,
+  });
+  logAudit(req.user, 'COD_FINAL_SELECTED', b.id, `Due at delivery ₹${pricing.remainingAmount + pricing.securityDeposit}`);
+  save();
+  res.json(b);
+});
+
+// Collect Remaining 80% + Security Deposit at Delivery / Visit (Vendor / Delivery / Admin)
+r.post('/bookings/:id/collect-final', auth, (req, res) => {
+  if (!['admin', 'vendor', 'delivery'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Not authorized to collect final payment' });
+  }
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const pricing = b.pricing || computeBookingPricing(b.items);
+  b.pricing = pricing;
+  if (!b.paymentSummary) b.paymentSummary = {};
+  if (b.paymentSummary.finalStatus === 'Paid') {
+    return res.status(409).json({ message: 'Remaining rental payment already recorded as Paid' });
+  }
+
+  const { method = 'Cash / UPI at Delivery' } = req.body || {};
+  const now = new Date().toISOString();
+  const collectedAmount = pricing.remainingAmount + pricing.securityDeposit;
+  const rate = Number(db.settings?.commissionRate || 30) / 100;
+  const comm = Math.round(pricing.remainingAmount * rate);
+
+  b.paymentSummary.finalStatus = 'Paid';
+  b.paymentSummary.finalPaidAt = now;
+  b.paymentSummary.depositStatus = pricing.securityDeposit > 0 ? 'Held' : 'Not Required';
+  if (b.status === 'Awaiting Final Payment') {
+    b.status = 'Ready for Pickup';
+  }
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  b.timeline.push({
+    status: b.status,
+    at: now,
+    by: req.user.name || req.user.email,
+    note: `Collected ₹${collectedAmount} (${method}) — Remaining ₹${pricing.remainingAmount} + Deposit ₹${pricing.securityDeposit}.`,
+  });
+
+  if (!Array.isArray(db.transactions)) db.transactions = [];
+  db.transactions.unshift({
+    id: 'TXN-' + Math.floor(1000 + Math.random() * 9000),
+    bookingId: b.id,
+    stage: 'final',
+    customer: b.customer?.name || 'Customer',
+    customerEmail: b.customer?.email || '',
+    method: String(method),
+    amount: collectedAmount,
+    rentalComponent: pricing.remainingAmount,
+    depositComponent: pricing.securityDeposit,
+    commission: comm,
+    netPayout: Math.max(0, pricing.remainingAmount - comm),
+    status: 'Paid',
+    createdAt: now,
+  });
+
+  logAudit(req.user, 'FINAL_PAYMENT_COLLECTED', b.id, `₹${collectedAmount} via ${method}`);
+  save();
+  res.json(b);
+});
+
+// Admin Manual Refund & Security Deposit Refund
+r.post('/bookings/:id/refund', auth, (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Only admin can issue refunds' });
+  }
+  const b = (db.bookings || []).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const { refundAmount = 0, depositRefundAmount = 0, reason = 'Manual refund processed by Admin' } = req.body || {};
+  const rAmt = Math.max(0, Number(refundAmount || 0));
+  const dAmt = Math.max(0, Number(depositRefundAmount || 0));
+  const totalRefund = rAmt + dAmt;
+  if (totalRefund <= 0) {
+    return res.status(400).json({ message: 'Provide a positive refundAmount or depositRefundAmount' });
+  }
+
+  const now = new Date().toISOString();
+  if (!b.paymentSummary) b.paymentSummary = {};
+  b.paymentSummary.refundAmount = Number(b.paymentSummary.refundAmount || 0) + rAmt;
+  b.paymentSummary.depositRefundAmount = Number(b.paymentSummary.depositRefundAmount || 0) + dAmt;
+  b.paymentSummary.refundStatus = 'Refunded';
+  if (dAmt > 0) b.paymentSummary.depositStatus = 'Refunded';
+  b.paymentSummary.refundedAt = now;
+
+  if (['Refund Pending', 'Cancelled', 'cancelled'].includes(b.status)) {
+    b.status = 'Refunded';
+  } else if (['Return Requested', 'Return Inspection', 'Delivered', 'Rental Active'].includes(b.status)) {
+    b.status = 'Completed';
+  }
+
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  b.timeline.push({
+    status: b.status,
+    at: now,
+    by: req.user.name || req.user.email,
+    note: `Refund ₹${totalRefund} (Rental: ₹${rAmt}, Deposit: ₹${dAmt}) — ${reason}`,
+  });
+
+  if (!Array.isArray(db.transactions)) db.transactions = [];
+  db.transactions.unshift({
+    id: 'TXN-' + Math.floor(1000 + Math.random() * 9000),
+    bookingId: b.id,
+    stage: 'refund',
+    customer: b.customer?.name || 'Customer',
+    customerEmail: b.customer?.email || '',
+    method: 'Admin Refund',
+    amount: -totalRefund,
+    rentalComponent: -rAmt,
+    depositComponent: -dAmt,
+    commission: 0,
+    netPayout: -totalRefund,
+    status: 'Refunded',
+    reason: String(reason),
+    createdAt: now,
+  });
+
+  logAudit(req.user, 'BOOKING_REFUND', b.id, `₹${totalRefund} (${reason})`);
+  save();
+
+  if (b.customer?.email) {
+    sendEmail({
+      to: b.customer.email,
+      subject: `STYLEZORA Refund Processed — ${b.id}`,
+      text: `Hi ${b.customer.name || 'Customer'}, a refund of ₹${totalRefund} (Rental: ₹${rAmt}, Security Deposit: ₹${dAmt}) has been processed for booking ${b.id}.`,
+    }).catch(() => {});
+  }
+
+  res.json(b);
+});
+
+// Policy-Based Booking Cancellation (Customer / Admin)
+r.post('/bookings/:id/cancel', auth, (req, res) => {
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const norm = normalizeStatus(b.status);
+  const blockedAfter = new Set(['PICKED_UP', 'OUT_FOR_DELIVERY', 'DELIVERED', 'RENTAL_ACTIVE', 'COMPLETED', 'CANCELLED', 'REJECTED']);
+  if (blockedAfter.has(norm) && req.user.role !== 'admin') {
+    return res.status(400).json({ message: `Booking in status "${b.status}" cannot be cancelled. Request a return or contact support.` });
+  }
+
+  const reason = String(req.body?.reason || 'Cancelled by customer').trim().slice(0, 200);
+  const now = new Date();
+  const startStr = b.items?.[0]?.startDate;
+  const hoursBeforeStart = startStr ? (new Date(`${startStr}T00:00:00`).getTime() - now.getTime()) / 3600000 : 999;
+  const freeHours = Number(db.rentalPolicy?.freeCancelHoursBeforeStart ?? 48);
+  const latePct = Number(db.rentalPolicy?.lateCancelFeePercent ?? 20);
+
+  const ps = b.paymentSummary || {};
+  const paidRental =
+    (ps.advanceStatus === 'Paid' ? Number(ps.advanceAmountPaid ?? ps.advanceAmount ?? 0) : 0) +
+    (ps.finalStatus === 'Paid' ? Number(ps.remainingAmount || 0) : 0);
+  const paidDeposit = ps.depositStatus === 'Held' ? Number(ps.securityDeposit || 0) : 0;
+  const totalPaid = paidRental + paidDeposit;
+
+  const cancellationFee = hoursBeforeStart >= freeHours ? 0 : Math.round(paidRental * (latePct / 100));
+  const refundableAmount = Math.max(0, totalPaid - cancellationFee);
+
+  b.status = 'CANCELLED';
+  b.cancellation = {
+    reason,
+    cancelledBy: req.user.email,
+    cancelledAt: now.toISOString(),
+    cancellationFee,
+    refundableAmount,
+  };
+  b.updatedAt = now.toISOString();
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  b.timeline.push({
+    status: 'CANCELLED',
+    at: now.toISOString(),
+    by: req.user.name || req.user.email,
+    note: `Cancelled (${reason}). Fee: ₹${cancellationFee}, Refundable: ₹${refundableAmount}.`,
+  });
+
+  releaseInventoryForBooking(b.id, `Cancelled: ${reason}`);
+
+  if (refundableAmount > 0) {
+    if (!Array.isArray(db.refunds)) db.refunds = [];
+    db.refunds.unshift({
+      id: 'RFD-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+      bookingId: b.id,
+      customerEmail: b.customer?.email || '',
+      type: 'CANCELLATION',
+      gateway: 'ledger',
+      requestedAmount: refundableAmount,
+      deductionAmount: cancellationFee,
+      refundedAmount: 0,
+      reason,
+      status: 'PENDING',
+      initiatedBy: req.user.email,
+      createdAt: now.toISOString(),
+    });
+    if (b.paymentSummary) b.paymentSummary.refundStatus = 'Pending';
+  }
+
+  notifyBookingParticipants(b, {
+    type: 'BOOKING_CANCELLED',
+    title: `Booking ${b.id} Cancelled`,
+    customerMsg: `Your booking ${b.id} has been cancelled.${refundableAmount > 0 ? ` Refund of ₹${refundableAmount} initiated.` : ''}`,
+    vendorMsg: `Booking ${b.id} was cancelled (${reason}). Inventory has been released.`,
+    adminMsg: refundableAmount > 0 ? `Cancellation refund ₹${refundableAmount} pending for ${b.id}.` : '',
+  });
+  logAudit(req.user, 'BOOKING_CANCELLED', b.id, `${reason} (Fee ₹${cancellationFee}, Refund ₹${refundableAmount})`);
+  save();
+  res.json(b);
+});
+
+// Vendor Accept / Reject Booking
+r.post('/bookings/:id/vendor-decision', auth, (req, res) => {
+  if (!['vendor', 'admin'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Only vendor or admin can accept or reject bookings' });
+  }
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const { decision, reason = '' } = req.body || {};
+  if (!['accept', 'reject'].includes(decision)) {
+    return res.status(400).json({ message: 'Decision must be accept or reject' });
+  }
+  const now = new Date().toISOString();
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+
+  if (decision === 'accept') {
+    b.status = 'VENDOR_ACCEPTED';
+    b.updatedAt = now;
+    b.timeline.push({
+      status: 'VENDOR_ACCEPTED',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: 'Vendor confirmed inventory & accepted booking.',
+    });
+    notifyBookingParticipants(b, {
+      type: 'VENDOR_ACCEPTED',
+      title: `Vendor Accepted ${b.id}`,
+      customerMsg: `Great news! The boutique accepted your booking ${b.id} and is preparing your look.`,
+    });
+    logAudit(req.user, 'VENDOR_ACCEPTED', b.id, 'Accepted by vendor');
+  } else {
+    const rejReason = String(reason || 'Inventory unavailable with vendor').trim().slice(0, 200);
+    b.status = 'REJECTED';
+    b.updatedAt = now;
+    b.rejectionReason = rejReason;
+    b.timeline.push({
+      status: 'REJECTED',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: `Vendor rejected booking: ${rejReason}`,
+    });
+    releaseInventoryForBooking(b.id, `Vendor rejected: ${rejReason}`);
+
+    const ps = b.paymentSummary || {};
+    const paidTotal =
+      (ps.advanceStatus === 'Paid' ? Number(ps.advanceAmountPaid ?? ps.advanceAmount ?? 0) : 0) +
+      (ps.finalStatus === 'Paid' ? Number(ps.remainingAmount || 0) : 0) +
+      (ps.depositStatus === 'Held' ? Number(ps.securityDeposit || 0) : 0);
+
+    if (paidTotal > 0) {
+      if (!Array.isArray(db.refunds)) db.refunds = [];
+      db.refunds.unshift({
+        id: 'RFD-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+        bookingId: b.id,
+        customerEmail: b.customer?.email || '',
+        type: 'VENDOR_REJECTION',
+        gateway: 'ledger',
+        requestedAmount: paidTotal,
+        deductionAmount: 0,
+        refundedAmount: 0,
+        reason: rejReason,
+        status: 'PENDING',
+        initiatedBy: req.user.email,
+        createdAt: now,
+      });
+      if (b.paymentSummary) b.paymentSummary.refundStatus = 'Pending';
+    }
+
+    notifyBookingParticipants(b, {
+      type: 'VENDOR_REJECTED',
+      title: `Booking ${b.id} Rejected`,
+      customerMsg: `Vendor could not fulfill booking ${b.id} (${rejReason}).${paidTotal > 0 ? ` Full refund of ₹${paidTotal} initiated.` : ''}`,
+      adminMsg: `Vendor rejected ${b.id} (${rejReason}). Refund ₹${paidTotal} pending.`,
+    });
+    logAudit(req.user, 'VENDOR_REJECTED', b.id, rejReason);
+  }
+
+  save();
+  res.json(b);
+});
+
+// In-App Notifications Feed
+r.get('/notifications', auth, (req, res) => {
+  const list = (db.notifications || []).filter(
+    (n) => n.recipientEmail === req.user.email || (req.user.role === 'admin' && n.recipientRole === 'admin')
+  );
+  res.json({
+    notifications: list,
+    unreadCount: list.filter((n) => !n.read).length,
+  });
+});
+
+r.patch('/notifications/read', auth, (req, res) => {
+  const { id } = req.body || {};
+  let updated = 0;
+  (db.notifications || []).forEach((n) => {
+    const owns = n.recipientEmail === req.user.email || (req.user.role === 'admin' && n.recipientRole === 'admin');
+    if (owns && (!id || n.id === id) && !n.read) {
+      n.read = true;
+      updated += 1;
+    }
+  });
+  if (updated) save();
+  res.json({ updated });
+});
+
+// Reverse Return Pickup Workflow (Accept -> Return OTP + Checklist Pickup -> Vendor Handover Ack)
+r.post('/bookings/:id/return-pickup', auth, (req, res) => {
+  if (!['delivery', 'vendor', 'admin'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Not authorized for return pickup operations' });
+  }
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const { action = 'accept', returnOtp = '', checklist = {}, pickupNote = '', pickupPhoto = '' } = req.body || {};
+  const now = new Date().toISOString();
+  if (!Array.isArray(db.deliveryAssignments)) db.deliveryAssignments = [];
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  if (!b.returnOtp) b.returnOtp = String(Math.floor(1000 + Math.random() * 9000));
+
+  let da = db.deliveryAssignments.find((x) => x.bookingId === b.id && x.taskType === 'RETURN_PICKUP');
+  if (!da) {
+    da = {
+      id: 'RET-DLV-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+      bookingId: b.id,
+      taskType: 'RETURN_PICKUP',
+      deliveryPartnerEmail: req.user.role === 'delivery' ? req.user.email : 'delivery@stylezora.demo',
+      vendorEmail: b.vendorEmail || b.items?.[0]?.vendorEmail || 'vendor@stylezora.demo',
+      customerEmail: b.customer?.email || '',
+      pickupAddress: `${b.customer?.address || ''}, ${b.customer?.city || ''} ${b.customer?.pin || ''}`,
+      dropAddress: b.pickupAddress || 'StyleZora Boutique Hub',
+      otpRequired: b.returnOtp,
+      status: 'ASSIGNED',
+      createdAt: now,
+    };
+    db.deliveryAssignments.unshift(da);
+  }
+
+  if (action === 'accept') {
+    da.status = 'ACCEPTED';
+    b.status = 'RETURN_PICKUP_SCHEDULED';
+    b.returnStatus = 'PICKUP_SCHEDULED';
+    b.updatedAt = now;
+    b.timeline.push({
+      status: 'RETURN_PICKUP_SCHEDULED',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: `Return pickup scheduled. Return OTP: ${b.returnOtp}`,
+    });
+    notifyBookingParticipants(b, {
+      type: 'RETURN_PICKUP_SCHEDULED',
+      title: `Return Pickup Scheduled: ${b.id}`,
+      customerMsg: `Delivery partner accepted your return pickup for ${b.id}. Share Return OTP ${b.returnOtp} at handover.`,
+    });
+  } else if (action === 'pickup') {
+    if (!['delivery', 'admin'].includes(req.user.role)) {
+      return res.status(403).json({ message: 'Only delivery partner or admin can complete return pickup' });
+    }
+    if (String(returnOtp || '').trim() !== String(b.returnOtp)) {
+      return res.status(400).json({ message: 'Invalid Return OTP. Ask customer for the 4-digit Return OTP.' });
+    }
+    da.status = 'PICKED_UP';
+    da.otpVerified = true;
+    da.checklist = {
+      tagIntact: Boolean(checklist.tagIntact),
+      noStains: Boolean(checklist.noStains),
+      noTears: Boolean(checklist.noTears),
+      accessoriesComplete: Boolean(checklist.accessoriesComplete),
+    };
+    da.podNote = String(pickupNote || '').trim().slice(0, 200);
+    if (pickupPhoto) da.podPhotos = [String(pickupPhoto)];
+
+    b.status = 'RETURN_PICKED_UP';
+    b.returnStatus = 'PICKED_UP';
+    b.returnPickup = {
+      pickedUpAt: now,
+      by: req.user.email,
+      checklist: da.checklist,
+      note: da.podNote,
+    };
+    b.updatedAt = now;
+    b.timeline.push({
+      status: 'RETURN_PICKED_UP',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: `Return picked up from customer (OTP verified). ${da.podNote || ''}`.trim(),
+    });
+    notifyBookingParticipants(b, {
+      type: 'RETURN_PICKED_UP',
+      title: `Return Picked Up: ${b.id}`,
+      customerMsg: `Return parcel for ${b.id} picked up and en route to boutique.`,
+      vendorMsg: `Return parcel for ${b.id} picked up by courier; arriving for inspection.`,
+    });
+  } else if (action === 'vendor_ack') {
+    if (!['vendor', 'delivery', 'admin'].includes(req.user.role)) {
+      return res.status(403).json({ message: 'Not authorized to acknowledge return handover' });
+    }
+    da.status = 'COMPLETED';
+    da.vendorAcknowledged = true;
+    b.status = 'INSPECTION_PENDING';
+    b.returnStatus = 'INSPECTION_PENDING';
+    b.updatedAt = now;
+    b.timeline.push({
+      status: 'INSPECTION_PENDING',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: 'Returned product received & acknowledged by vendor. Inspection pending.',
+    });
+    notifyBookingParticipants(b, {
+      type: 'INSPECTION_PENDING',
+      title: `Return Received by Boutique: ${b.id}`,
+      customerMsg: `Your returned outfit for ${b.id} reached the boutique. Quality inspection is in progress.`,
+      vendorMsg: `Return for ${b.id} acknowledged. Please submit the 10-point return inspection.`,
+    });
+  } else {
+    return res.status(400).json({ message: 'Invalid return-pickup action (use accept | pickup | vendor_ack)' });
+  }
+
+  logAudit(req.user, 'RETURN_PICKUP_' + action.toUpperCase(), b.id, b.status);
+  save();
+  res.json(b);
+});
+
+// Rental Period Lifecycle & Overdue Check
+r.get('/rentals/status', auth, (req, res) => {
+  const all = evaluateRentalLifecycle();
+  const mine = visible(req.user);
+  const mineIds = new Set(mine.map((b) => b.id));
+  const list = req.user.role === 'admin' ? all : all.filter((rn) => mineIds.has(rn.bookingId));
+  res.json({ rentals: list, policy: db.rentalPolicy || {} });
+});
+
+// Rental Extension Availability & Price Quote
+r.post('/bookings/:id/extend/quote', auth, (req, res) => {
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+  try {
+    const quote = quoteRentalExtension(b, req.body?.newEndDate);
+    res.json(quote);
+  } catch (err) {
+    res.status(err.status || 400).json({ message: err.message });
+  }
 });
 
 // Bulk Update Booking Status
@@ -274,6 +1221,7 @@ r.delete('/bookings/:id', auth, (req, res) => {
   const idx = db.bookings.findIndex((x) => x.id === req.params.id);
   if (idx === -1) return res.status(404).json({ message: 'Booking not found' });
   const [removed] = db.bookings.splice(idx, 1);
+  releaseInventoryForBooking(removed.id, 'Booking deleted by admin');
   logAudit(req.user, 'BOOKING_DELETED', removed.id, removed.customer?.name || '');
   save();
   res.json({ message: 'Booking deleted', id: removed.id });
@@ -439,27 +1387,295 @@ r.get('/returns', auth, (req, res) => {
 });
 
 r.post('/returns', (req, res) => {
-  const { bookingId, customerName, customerEmail, customerPhone, reason, notes, items } = req.body || {};
+  const {
+    bookingId,
+    customerName,
+    customerEmail,
+    customerPhone,
+    reason,
+    notes,
+    pickupDate = '',
+    pickupSlot = 'Morning (9 AM – 1 PM)',
+    images = [],
+    items,
+  } = req.body || {};
   if (!bookingId || !reason) {
     return res.status(400).json({ message: 'Provide booking ID and return reason' });
   }
+  const cleanId = String(bookingId).trim().toUpperCase();
+  const booking = (db.bookings || []).find((b) => String(b.id).toUpperCase() === cleanId);
+  const now = new Date().toISOString();
   const ret = {
     id: 'RET-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
-    bookingId: String(bookingId).toUpperCase(),
-    customerName: String(customerName || ''),
-    customerEmail: String(customerEmail || '').toLowerCase(),
-    customerPhone: String(customerPhone || ''),
+    bookingId: cleanId,
+    customerName: String(customerName || booking?.customer?.name || ''),
+    customerEmail: String(customerEmail || booking?.customer?.email || '').toLowerCase(),
+    customerPhone: String(customerPhone || booking?.customer?.phone || ''),
     reason: String(reason),
     notes: String(notes || ''),
-    items: Array.isArray(items) ? items : [],
+    pickupDate: String(pickupDate || now.slice(0, 10)),
+    pickupSlot: String(pickupSlot || 'Morning (9 AM – 1 PM)'),
+    images: Array.isArray(images) ? images.slice(0, 5) : [],
+    items: Array.isArray(items) ? items : booking?.items || [],
     status: 'pending',
-    step: 1, // 1: Requested, 2: Pickup Scheduled, 3: Quality Check, 4: Refund Initiated
-    createdAt: new Date().toISOString(),
+    step: 1,
+    createdAt: now,
   };
   if (!Array.isArray(db.returns)) db.returns = [];
   db.returns.unshift(ret);
+
+  if (booking) {
+    booking.status = 'RETURN_REQUESTED';
+    booking.returnStatus = 'REQUESTED';
+    booking.updatedAt = now;
+    if (!Array.isArray(booking.timeline)) booking.timeline = [];
+    booking.timeline.push({
+      status: 'RETURN_REQUESTED',
+      at: now,
+      by: ret.customerName || ret.customerEmail || 'Customer',
+      note: `Return requested (${ret.reason}). Pickup: ${ret.pickupDate} ${ret.pickupSlot}`,
+    });
+    notifyBookingParticipants(booking, {
+      type: 'RETURN_REQUESTED',
+      title: `Return Requested: ${booking.id}`,
+      customerMsg: `Return request ${ret.id} submitted for ${booking.id}.`,
+      vendorMsg: `Customer requested return for ${booking.id} (${ret.reason}).`,
+      deliveryMsg: `New return pickup request ${ret.id} for booking ${booking.id}.`,
+    });
+  }
+
   save();
   res.status(201).json(ret);
+});
+
+// 10-Point Vendor Return Inspection
+r.post('/bookings/:id/return-inspection', auth, (req, res) => {
+  if (!['vendor', 'admin'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Only vendor or admin can submit return inspection' });
+  }
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const {
+    checklist = {},
+    outcome = 'GOOD',
+    beforePhotos = [],
+    afterPhotos = [],
+    notes = '',
+    recommendedDeduction = 0,
+  } = req.body || {};
+
+  const now = new Date().toISOString();
+  const ded = Math.max(0, Number(recommendedDeduction || 0));
+  const dep = Number(b.paymentSummary?.securityDeposit || b.pricing?.securityDeposit || 0);
+  const insp = {
+    id: 'INSP-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+    bookingId: b.id,
+    vendorEmail: b.vendorEmail || req.user.email,
+    inspectorEmail: req.user.email,
+    checklist: {
+      productReceived: Boolean(checklist.productReceived),
+      correctProductVerified: Boolean(checklist.correctProductVerified),
+      sizeVariantVerified: Boolean(checklist.sizeVariantVerified),
+      goodCondition: Boolean(checklist.goodCondition),
+      fabricIntact: Boolean(checklist.fabricIntact),
+      noStains: Boolean(checklist.noStains),
+      noTears: Boolean(checklist.noTears),
+      accessoriesComplete: Boolean(checklist.accessoriesComplete),
+      partsComplete: Boolean(checklist.partsComplete),
+      noOtherDamage: Boolean(checklist.noOtherDamage),
+    },
+    outcome: ['GOOD', 'DAMAGED', 'MISSING_ACCESSORIES'].includes(outcome) ? outcome : 'GOOD',
+    beforePhotos: Array.isArray(beforePhotos) ? beforePhotos.slice(0, 4) : [],
+    afterPhotos: Array.isArray(afterPhotos) ? afterPhotos.slice(0, 4) : [],
+    notes: String(notes || '').trim().slice(0, 400),
+    recommendedDeduction: ded,
+    status: ded > 0 || outcome !== 'GOOD' ? 'SUBMITTED' : 'APPROVED',
+    createdAt: now,
+  };
+
+  if (!Array.isArray(db.returnInspections)) db.returnInspections = [];
+  db.returnInspections.unshift(insp);
+  b.returnInspection = insp;
+  b.updatedAt = now;
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+
+  if (insp.outcome === 'GOOD' && ded === 0) {
+    b.status = 'COMPLETED';
+    b.returnStatus = 'INSPECTION_PASSED';
+    b.completedAt = now;
+    releaseInventoryForBooking(b.id, 'Return inspection passed');
+    if (dep > 0 && b.paymentSummary?.depositStatus === 'Held') {
+      if (!Array.isArray(db.refunds)) db.refunds = [];
+      db.refunds.unshift({
+        id: 'RFD-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+        bookingId: b.id,
+        customerEmail: b.customer?.email || '',
+        type: 'SECURITY_DEPOSIT',
+        gateway: 'ledger',
+        requestedAmount: dep,
+        deductionAmount: 0,
+        refundedAmount: 0,
+        reason: 'Return inspection passed — full security deposit refund',
+        status: 'PENDING',
+        initiatedBy: req.user.email,
+        createdAt: now,
+      });
+    }
+    b.timeline.push({
+      status: 'COMPLETED',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: `10-point return inspection passed (${insp.notes || 'Good condition'}).`,
+    });
+    notifyBookingParticipants(b, {
+      type: 'INSPECTION_COMPLETED',
+      title: `Return Inspection Passed: ${b.id}`,
+      customerMsg: `Your returned outfit for ${b.id} passed inspection.${dep > 0 ? ` Security deposit refund of ₹${dep} queued.` : ''}`,
+    });
+  } else {
+    b.status = 'INSPECTION_PENDING';
+    b.returnStatus = 'DEDUCTION_PROPOSED';
+    b.timeline.push({
+      status: 'INSPECTION_PENDING',
+      at: now,
+      by: req.user.name || req.user.email,
+      note: `Return inspection flagged ${insp.outcome}. Recommended deduction: ₹${ded}. ${insp.notes}`,
+    });
+    if (b.items?.[0]?.id) {
+      adjustProductConditionStock(b.items[0].id, {
+        damagedDelta: insp.outcome === 'DAMAGED' ? 1 : 0,
+        maintenanceDelta: 1,
+        user: req.user,
+        reason: `Return damage claim on ${b.id}`,
+      });
+    }
+    notifyBookingParticipants(b, {
+      type: 'INSPECTION_DEDUCTION',
+      title: `Inspection Result for ${b.id}`,
+      customerMsg: `Vendor reported ${insp.outcome} with proposed deduction ₹${ded}. You may challenge/dispute within ${db.rentalPolicy?.disputeWindowHours || 48}h.`,
+      adminMsg: `Damage/deduction ₹${ded} proposed on ${b.id}.`,
+    });
+  }
+
+  logAudit(req.user, 'RETURN_INSPECTION', b.id, `${insp.outcome} (deduction ₹${ded})`);
+  save();
+  res.json(b);
+});
+
+// Customer Dispute / Challenge Deduction
+r.post('/bookings/:id/dispute', auth, (req, res) => {
+  const b = visible(req.user).find((x) => x.id === req.params.id);
+  if (!b) return res.status(404).json({ message: 'Booking not found' });
+
+  const reason = String(req.body?.reason || '').trim().slice(0, 400);
+  if (!reason) return res.status(400).json({ message: 'Provide dispute reason' });
+  const now = new Date().toISOString();
+
+  if (!Array.isArray(db.disputes)) db.disputes = [];
+  const dispute = {
+    id: 'DSP-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+    bookingId: b.id,
+    inspectionId: b.returnInspection?.id || '',
+    raisedByEmail: req.user.email,
+    raisedByRole: req.user.role,
+    reason,
+    evidencePhotos: Array.isArray(req.body?.evidencePhotos) ? req.body.evidencePhotos.slice(0, 4) : [],
+    claimedDeduction: Number(b.returnInspection?.recommendedDeduction || 0),
+    approvedDeduction: 0,
+    status: 'OPEN',
+    createdAt: now,
+  };
+  db.disputes.unshift(dispute);
+
+  b.status = 'DISPUTED';
+  b.returnStatus = 'DISPUTED';
+  b.disputeId = dispute.id;
+  b.updatedAt = now;
+  if (!Array.isArray(b.timeline)) b.timeline = [];
+  b.timeline.push({
+    status: 'DISPUTED',
+    at: now,
+    by: req.user.name || req.user.email,
+    note: `Dispute raised (${dispute.id}): ${reason}`,
+  });
+
+  notifyBookingParticipants(b, {
+    type: 'DISPUTE_RAISED',
+    title: `Dispute Raised: ${b.id}`,
+    vendorMsg: `Customer challenged return deduction on ${b.id} (${reason}).`,
+    adminMsg: `New dispute ${dispute.id} on booking ${b.id} requires review.`,
+  });
+  logAudit(req.user, 'DISPUTE_RAISED', b.id, `${dispute.id}: ${reason}`);
+  save();
+  res.status(201).json({ booking: b, dispute });
+});
+
+// Admin Resolve Dispute
+r.post('/disputes/:id/resolve', auth, (req, res) => {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ message: 'Only admin can resolve disputes' });
+  }
+  const dispute = (db.disputes || []).find((d) => d.id === req.params.id);
+  if (!dispute) return res.status(404).json({ message: 'Dispute not found' });
+
+  const approvedDeduction = Math.max(0, Number(req.body?.approvedDeduction ?? 0));
+  const resolutionNote = String(req.body?.resolutionNote || 'Resolved by Admin').trim().slice(0, 300);
+  const now = new Date().toISOString();
+
+  dispute.approvedDeduction = approvedDeduction;
+  dispute.resolutionNote = resolutionNote;
+  dispute.resolvedBy = req.user.email;
+  dispute.status = 'RESOLVED';
+  dispute.updatedAt = now;
+
+  const b = (db.bookings || []).find((x) => x.id === dispute.bookingId);
+  if (b) {
+    b.status = 'COMPLETED';
+    b.returnStatus = 'RESOLVED';
+    b.completedAt = now;
+    if (b.returnInspection) {
+      b.returnInspection.approvedDeduction = approvedDeduction;
+      b.returnInspection.status = 'RESOLVED';
+    }
+    releaseInventoryForBooking(b.id, 'Dispute resolved');
+    const dep = Number(b.paymentSummary?.securityDeposit || b.pricing?.securityDeposit || 0);
+    const netRefund = Math.max(0, dep - approvedDeduction);
+    if (netRefund > 0) {
+      if (!Array.isArray(db.refunds)) db.refunds = [];
+      db.refunds.unshift({
+        id: 'RFD-' + crypto.randomBytes(3).toString('hex').toUpperCase(),
+        bookingId: b.id,
+        customerEmail: b.customer?.email || '',
+        type: approvedDeduction > 0 ? 'PARTIAL' : 'SECURITY_DEPOSIT',
+        gateway: 'ledger',
+        requestedAmount: netRefund,
+        deductionAmount: approvedDeduction,
+        refundedAmount: 0,
+        reason: `Dispute ${dispute.id} resolved (${resolutionNote})`,
+        status: 'PENDING',
+        initiatedBy: req.user.email,
+        createdAt: now,
+      });
+    }
+    if (!Array.isArray(b.timeline)) b.timeline = [];
+    b.timeline.push({
+      status: 'COMPLETED',
+      at: now,
+      by: req.user.email,
+      note: `Dispute ${dispute.id} resolved. Approved deduction: ₹${approvedDeduction}.`,
+    });
+    notifyBookingParticipants(b, {
+      type: 'DISPUTE_RESOLVED',
+      title: `Dispute Resolved: ${b.id}`,
+      customerMsg: `Dispute ${dispute.id} resolved (${resolutionNote}). Approved deduction: ₹${approvedDeduction}.`,
+      vendorMsg: `Dispute ${dispute.id} on ${b.id} resolved by Admin.`,
+    });
+  }
+
+  logAudit(req.user, 'DISPUTE_RESOLVED', dispute.id, `Approved deduction ₹${approvedDeduction}`);
+  save();
+  res.json({ dispute, booking: b || null });
 });
 
 r.patch('/returns/:id/status', auth, (req, res) => {
@@ -468,9 +1684,20 @@ r.patch('/returns/:id/status', auth, (req, res) => {
   }
   const item = (db.returns || []).find(x => x.id === req.params.id);
   if (!item) return res.status(404).json({ message: 'Return request not found' });
-  const { status, step } = req.body || {};
+  const { status, step, inspection } = req.body || {};
   if (status) item.status = status;
   if (step) item.step = Number(step);
+  if (inspection && typeof inspection === 'object') {
+    item.inspection = {
+      tagIntact: Boolean(inspection.tagIntact),
+      noStains: Boolean(inspection.noStains),
+      embroideryOk: Boolean(inspection.embroideryOk),
+      notes: String(inspection.notes || '').trim().slice(0, 200),
+      checkedBy: req.user.email,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  logAudit(req.user, 'RETURN_UPDATED', item.id, `${item.status} (step ${item.step})`);
   save();
   res.json(item);
 });
@@ -539,39 +1766,57 @@ r.patch('/partner-listings/:id/status', auth, (req, res) => {
   res.json(item);
 });
 
-// Date Availability Checker
+// Date + Size + Quantity Availability Checker
 r.get('/check-availability', (req, res) => {
-  const { productId, startDate, days = 3 } = req.query;
+  const { productId, productName = '', size = '', startDate, endDate = '', days = 3, qty = 1 } = req.query;
   if (!productId || !startDate) {
     return res.status(400).json({ message: 'Provide productId and startDate' });
   }
-  const reqStart = new Date(startDate);
-  const duration = parseInt(days, 10) || 3;
-  const reqEnd = new Date(reqStart);
-  reqEnd.setDate(reqEnd.getDate() + duration);
-
-  const pid = Number(productId);
-  const prod = (db.products || products).find((x) => x.id === pid);
-  const blockedConflict = (prod?.blockedDates || []).some((dStr) => {
-    const bd = new Date(dStr);
-    return bd >= reqStart && bd < reqEnd;
+  const sDate = String(startDate).slice(0, 10);
+  const eDate = endDate ? String(endDate).slice(0, 10) : computeEndDate(sDate, `${days} days`);
+  const result = getAvailabilityForRange({
+    productId,
+    productName,
+    size,
+    startDate: sDate,
+    endDate: eDate,
+    qty: Number(qty || 1),
   });
-
-  const bookingConflict = (db.bookings || []).some(b => {
-    if (b.status === 'cancelled') return false;
-    return (b.items || []).some(item => {
-      if (item.id !== pid) return false;
-      const bStart = new Date(item.startDate);
-      const bDuration = parseInt(item.rental || '3', 10) || 3;
-      const bEnd = new Date(bStart);
-      bEnd.setDate(bEnd.getDate() + bDuration);
-      // Overlap formula: startA < endB && endA > startB
-      return reqStart < bEnd && reqEnd > bStart;
-    });
+  res.json({
+    ...result,
+    productId,
+    conflictDates: !result.available,
   });
+});
 
-  const conflict = blockedConflict || bookingConflict;
-  res.json({ available: !conflict, productId: pid, startDate, conflictDates: conflict, blocked: blockedConflict });
+// Multi-day Availability Calendar for Product Detail Page
+r.get('/availability-calendar', (req, res) => {
+  const { productId, size = '', fromDate = '', days = 30 } = req.query;
+  if (!productId) {
+    return res.status(400).json({ message: 'Provide productId' });
+  }
+  const calendar = getAvailabilityCalendar({ productId, size, fromDate, days: Number(days || 30) });
+  res.json({ productId, size, calendar });
+});
+
+// Adjust damaged / maintenance inventory units (Vendor / Admin)
+r.patch('/products/:id/condition', auth, (req, res) => {
+  if (!['admin', 'vendor'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Only vendor or admin can update inventory condition' });
+  }
+  const prod = findCatalogProduct(req.params.id);
+  if (!prod) return res.status(404).json({ message: 'Product not found' });
+  if (req.user.role === 'vendor' && !isVendorProduct(prod, req.user.email)) {
+    return res.status(403).json({ message: 'Not authorized for this product' });
+  }
+  const { damagedDelta = 0, maintenanceDelta = 0, reason = '' } = req.body || {};
+  const updated = adjustProductConditionStock(prod.id, {
+    damagedDelta,
+    maintenanceDelta,
+    user: req.user,
+    reason,
+  });
+  res.json(updated);
 });
 
 // --- Production Admin Operations Endpoints ---
@@ -796,31 +2041,60 @@ r.delete('/damage-reports/:id', auth, requireAdmin, (req, res) => {
   res.json({ id: removed.id });
 });
 
-// Settlements
+function computeVendorEarnings(bookingsList, vendorEmail = '') {
+  const rate = Number(db.settings?.commissionRate || 30) / 100;
+  const eligibleStatuses = new Set(['COMPLETED', 'Completed', 'DELIVERED', 'delivered']);
+  const eligible = bookingsList.filter((b) => eligibleStatuses.has(b.status) && b.returnStatus !== 'DISPUTED');
+  const grossRental = eligible.reduce((s, b) => s + Number(b.total || 0), 0);
+  const platformCommission = Math.round(grossRental * rate);
+  const refundAdjustments = eligible.reduce((s, b) => s + Number(b.paymentSummary?.refundAmount || 0), 0);
+  const netEarned = Math.max(0, grossRental - platformCommission - refundAdjustments);
+  const alreadyClaimed = (db.settlements || [])
+    .filter((st) => (!vendorEmail || st.vendorEmail === vendorEmail) && st.status !== 'Rejected')
+    .reduce((s, st) => s + Number(st.net || 0), 0);
+  const availablePayout = Math.max(0, netEarned - alreadyClaimed);
+  return {
+    eligibleCount: eligible.length,
+    grossRental,
+    platformCommission,
+    refundAdjustments,
+    netEarned,
+    alreadyClaimed,
+    availablePayout,
+  };
+}
+
+// Vendor Earnings Summary
+r.get('/vendor/earnings', auth, (req, res) => {
+  if (!['admin', 'vendor'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Vendor or Admin access required' });
+  }
+  const rows = req.user.role === 'vendor' ? visible(req.user) : db.bookings || [];
+  const summary = computeVendorEarnings(rows, req.user.role === 'vendor' ? req.user.email : '');
+  res.json(summary);
+});
+
+// Settlements (linked to eligible completed rentals)
 r.post('/settlements/request', auth, (req, res) => {
   if (!['admin', 'vendor'].includes(req.user.role)) {
     return res.status(403).json({ message: 'Vendor or Admin access required' });
   }
-  const rate = Number(db.settings?.commissionRate || 30) / 100;
-  const vendorBookings = (req.user.role === 'vendor' ? visible(req.user) : db.bookings || []).filter(
-    (b) => b.status !== 'cancelled'
-  );
-  const gross = Math.max(
-    Number(req.body?.gross || 0),
-    vendorBookings.reduce((s, b) => s + Number(b.total || 0), 0)
-  );
-  if (gross <= 0) {
-    return res.status(400).json({ message: 'No eligible sales balance for payout request' });
+  const rows = req.user.role === 'vendor' ? visible(req.user) : db.bookings || [];
+  const summary = computeVendorEarnings(rows, req.user.role === 'vendor' ? req.user.email : '');
+  const gross = Number(req.body?.gross || summary.availablePayout || 0);
+  if (summary.availablePayout <= 0 || gross <= 0) {
+    return res.status(400).json({ message: 'No eligible completed rental balance available for payout' });
   }
-  const commission = Math.round(gross * rate);
-  const net = Math.max(0, gross - commission);
+  const net = Math.min(summary.availablePayout, Math.max(1, Number(req.body?.net || summary.availablePayout)));
+  const rate = Number(db.settings?.commissionRate || 30) / 100;
+  const commission = Math.round(net * rate);
   const prof = db.profiles?.[req.user.email] || {};
   const item = {
     id: 'STL-' + Math.floor(100 + Math.random() * 899),
     vendor: req.user.name || req.user.email,
     vendorEmail: req.user.email,
     payoutMethod: prof.upiId || prof.bankAccount || 'Default Bank/UPI',
-    gross,
+    gross: Math.round(net / Math.max(0.1, 1 - rate)),
     commission,
     net,
     status: 'Pending',
@@ -899,6 +2173,41 @@ r.put('/settings', auth, requireAdmin, (req, res) => {
   res.json(db.settings);
 });
 
+r.put('/rental-policy', auth, requireAdmin, (req, res) => {
+  db.rentalPolicy = { ...(db.rentalPolicy || {}), ...(req.body || {}) };
+  logAudit(req.user, 'RENTAL_POLICY_UPDATED', 'Rental Policy', JSON.stringify(req.body || {}));
+  save();
+  res.json(db.rentalPolicy);
+});
+
+// Admin 13-KPI Overview
+r.get('/admin/overview', auth, requireAdmin, (req, res) => {
+  evaluateRentalLifecycle();
+  const all = db.bookings || [];
+  const today = new Date().toISOString().slice(0, 10);
+  const rate = Number(db.settings?.commissionRate || 30) / 100;
+  const nonCancelled = all.filter((b) => !['Cancelled', 'cancelled', 'CANCELLED', 'REJECTED', 'Refunded'].includes(b.status));
+  const totalRentalRevenue = nonCancelled.reduce((s, b) => s + Number(b.total || 0), 0);
+  const platformCommission = Math.round(totalRentalRevenue * rate);
+  const vendorEarnings = Math.max(0, totalRentalRevenue - platformCommission);
+
+  res.json({
+    totalBookings: all.length,
+    todayBookings: all.filter((b) => String(b.createdAt || '').slice(0, 10) === today).length,
+    upcomingRentals: all.filter((b) => ['Booking Confirmed', 'CONFIRMED', 'VENDOR_ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP', 'Ready for Pickup'].includes(b.status)).length,
+    activeRentals: all.filter((b) => ['Delivered', 'DELIVERED', 'delivered', 'Rental Active', 'RENTAL_ACTIVE'].includes(b.status)).length,
+    completedRentals: all.filter((b) => ['Completed', 'COMPLETED'].includes(b.status)).length,
+    pendingReturns: all.filter((b) => ['Return Requested', 'RETURN_REQUESTED', 'RETURN_PICKUP_SCHEDULED', 'RETURN_PICKED_UP', 'INSPECTION_PENDING'].includes(b.status)).length,
+    overdueReturns: (db.rentals || []).filter((rn) => rn.status === 'OVERDUE').length,
+    cancelledBookings: all.filter((b) => ['Cancelled', 'cancelled', 'CANCELLED', 'REJECTED'].includes(b.status)).length,
+    refundPending: (db.refunds || []).filter((rf) => rf.status === 'PENDING').length + all.filter((b) => b.status === 'Refund Pending').length,
+    disputedReturns: (db.disputes || []).filter((dp) => dp.status === 'OPEN').length,
+    totalRentalRevenue,
+    vendorEarnings,
+    platformCommission,
+  });
+});
+
 r.put('/permissions', auth, requireAdmin, (req, res) => {
   db.permissions = { ...(db.permissions || {}), ...(req.body || {}) };
   logAudit(req.user, 'PERMISSIONS_SAVED', 'Role Access Matrix');
@@ -926,6 +2235,12 @@ r.patch('/transactions/:id/status', auth, (req, res) => {
 });
 
 // Reviews & Ratings
+r.get('/reviews', (req, res) => {
+  const pid = req.query.productId ? Number(req.query.productId) : null;
+  const list = (db.reviews || []).filter((rv) => !pid || Number(rv.productId) === pid);
+  res.json(list);
+});
+
 r.post('/reviews', (req, res) => {
   const { productId, productName = 'Designer Look', customer = 'Customer', rating = 5, comment = '' } = req.body || {};
   if (!comment?.trim()) return res.status(400).json({ message: 'Review comment is required' });
