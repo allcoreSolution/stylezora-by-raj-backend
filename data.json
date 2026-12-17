@@ -2800,9 +2800,10 @@
       "qty": 1,
       "startDate": "2026-12-18",
       "endDate": "2026-12-21",
-      "status": "HELD",
+      "status": "RELEASED",
       "expiresAt": "2026-12-16T13:10:29.914Z",
-      "createdAt": "2026-12-16T12:55:29.914Z"
+      "createdAt": "2026-12-16T12:55:29.914Z",
+      "releasedReason": "Hold expired"
     },
     {
       "id": "RES-1CB8BBC3",
@@ -2814,9 +2815,10 @@
       "qty": 1,
       "startDate": "2026-12-18",
       "endDate": "2026-12-21",
-      "status": "HELD",
+      "status": "RELEASED",
       "expiresAt": "2026-12-16T13:08:46.698Z",
-      "createdAt": "2026-12-16T12:53:46.698Z"
+      "createdAt": "2026-12-16T12:53:46.698Z",
+      "releasedReason": "Hold expired"
     },
     {
       "id": "RES-F1BA5D41",
@@ -2828,9 +2830,10 @@
       "qty": 1,
       "startDate": "2026-12-18",
       "endDate": "2026-12-21",
-      "status": "HELD",
+      "status": "RELEASED",
       "expiresAt": "2026-12-16T13:08:05.827Z",
-      "createdAt": "2026-12-16T12:53:05.827Z"
+      "createdAt": "2026-12-16T12:53:05.827Z",
+      "releasedReason": "Hold expired"
     },
     {
       "id": "RES-24FDD833",
@@ -2842,9 +2845,10 @@
       "qty": 1,
       "startDate": "2026-12-18",
       "endDate": "2026-12-21",
-      "status": "HELD",
+      "status": "RELEASED",
       "expiresAt": "2026-12-16T13:05:24.336Z",
-      "createdAt": "2026-12-16T12:50:24.336Z"
+      "createdAt": "2026-12-16T12:50:24.336Z",
+      "releasedReason": "Hold expired"
     },
     {
       "id": "RES-B5E19F33",
@@ -2856,9 +2860,10 @@
       "qty": 1,
       "startDate": "2026-12-18",
       "endDate": "2026-12-21",
-      "status": "HELD",
+      "status": "RELEASED",
       "expiresAt": "2026-12-16T13:04:49.057Z",
-      "createdAt": "2026-12-16T12:49:49.057Z"
+      "createdAt": "2026-12-16T12:49:49.057Z",
+      "releasedReason": "Hold expired"
     },
     {
       "id": "RES-55A32AB4",
