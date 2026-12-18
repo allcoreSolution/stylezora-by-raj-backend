@@ -19,6 +19,7 @@ import {
   initialUsers,
   initialVendors,
 } from './seedData.js';
+import { MASTER_CATEGORIES, OCCASION_COLLECTIONS } from './masterCatalogue.js';
 
 export {
   initialProducts,
@@ -45,12 +46,45 @@ export const db = fs.existsSync(FILE)
   ? JSON.parse(fs.readFileSync(FILE, 'utf8'))
   : buildSeedDatabase();
 
-if (!Array.isArray(db.products) || db.products.length === 0) db.products = [...initialProducts];
+if (!Array.isArray(db.products) || db.products.length === 0) {
+  db.products = [...initialProducts];
+} else {
+  const existingIds = new Set(db.products.map((p) => String(p.id)));
+  for (const seedProd of initialProducts) {
+    if (!existingIds.has(String(seedProd.id))) {
+      db.products.push(seedProd);
+    }
+  }
+}
 if (!Array.isArray(db.bookings) || db.bookings.length === 0) db.bookings = [...initialBookings];
 if (!Array.isArray(db.users) || db.users.length === 0) db.users = [...initialUsers];
 if (!Array.isArray(db.returns)) db.returns = [...initialReturns];
 if (!Array.isArray(db.partnerListings)) db.partnerListings = [...initialPartnerListings];
-if (!Array.isArray(db.categories)) db.categories = [...initialCategories];
+if (!Array.isArray(db.categories) || db.categories.length === 0) {
+  db.categories = [...MASTER_CATEGORIES];
+} else {
+  const masterNames = new Set(MASTER_CATEGORIES.map((m) => m.name.toLowerCase()));
+  db.categories = db.categories.filter(
+    (c) => masterNames.has(String(c.name || '').toLowerCase()) || (Array.isArray(c.subcategories) && c.subcategories.length > 0)
+  );
+  const byName = new Map(db.categories.map((c) => [String(c.name || '').toLowerCase(), c]));
+  for (const mc of MASTER_CATEGORIES) {
+    const existing = byName.get(mc.name.toLowerCase());
+    if (!existing) {
+      db.categories.push({ ...mc });
+    } else if (!Array.isArray(existing.subcategories) || existing.subcategories.length === 0) {
+      existing.subcategories = mc.subcategories;
+      existing.gender = existing.gender || mc.gender;
+      existing.ageGroup = existing.ageGroup || mc.ageGroup;
+      existing.image = existing.image || mc.image;
+      existing.desc = existing.desc || mc.desc;
+    }
+  }
+}
+if (!Array.isArray(db.occasions) || db.occasions.length === 0) {
+  db.occasions = [...OCCASION_COLLECTIONS];
+}
+if (!Array.isArray(db.categoryRequests)) db.categoryRequests = [];
 if (!Array.isArray(db.vendors)) db.vendors = [...initialVendors];
 if (!Array.isArray(db.coupons)) db.coupons = [...initialCoupons];
 if (!Array.isArray(db.banners)) db.banners = [...initialBanners];

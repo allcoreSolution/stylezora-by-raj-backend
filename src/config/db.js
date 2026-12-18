@@ -35,6 +35,8 @@ const COLLECTION_KEYS = [
   ['refunds', 'refunds'],
   ['notifications', 'notifications'],
   ['disputes', 'disputes'],
+  ['occasions', 'occasions'],
+  ['categoryRequests', 'categoryrequests'],
 ];
 
 const CONFIG_KEYS = ['settings', 'permissions', 'profiles', 'emails', 'otps', 'rentalPolicy'];
@@ -42,7 +44,7 @@ const CONFIG_KEYS = ['settings', 'permissions', 'profiles', 'emails', 'otps', 'r
 let mongoReady = false;
 let syncQueue = Promise.resolve();
 
-async function writeAllCollections(dbRef) {
+export async function writeAllCollections(dbRef) {
   const nativeDb = mongoose.connection.db;
   if (!nativeDb) return;
 

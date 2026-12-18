@@ -32,7 +32,7 @@ export const computeBookingPricing = (items = [], promoCode = '') => {
       item;
     const price = Number(prod.price || item.price || 0);
     const qty = Math.max(1, Number(item.qty || 1));
-    const dep = Math.max(0, Number(prod.deposit ?? item.deposit ?? 0));
+    const dep = Math.round(price * 0.2);
     rentalSubtotal += price * qty;
     securityDeposit += dep * qty;
   }
@@ -109,8 +109,8 @@ export const computeBookingPricing = (items = [], promoCode = '') => {
 r.post('/create-order', async (req, res) => {
   try {
     const { bookingId, stage = 'advance', newEndDate = '' } = req.body || {};
-    if (!bookingId || !['advance', 'final', 'extension'].includes(stage)) {
-      return res.status(400).json({ message: 'Provide valid bookingId and stage (advance | final | extension)' });
+    if (!bookingId || !['advance', 'full', 'final', 'extension'].includes(stage)) {
+      return res.status(400).json({ message: 'Provide valid bookingId and stage (advance | full | final | extension)' });
     }
 
     const booking = (db.bookings || []).find((b) => b.id === bookingId);
@@ -131,6 +131,9 @@ r.post('/create-order', async (req, res) => {
 
     if (stage === 'advance' && booking.paymentSummary.advanceStatus === 'Paid') {
       return res.status(409).json({ message: '20% advance payment is already completed for this booking' });
+    }
+    if (stage === 'full' && booking.paymentSummary.advanceStatus === 'Paid' && booking.paymentSummary.remainingStatus === 'Paid') {
+      return res.status(409).json({ message: 'Full payment is already completed for this booking' });
     }
     if (stage === 'final' && booking.paymentSummary.finalStatus === 'Paid') {
       return res.status(409).json({ message: 'Remaining rental and security deposit are already paid' });
@@ -165,10 +168,16 @@ r.post('/create-order', async (req, res) => {
       { rentalSubtotal: 0, advanceAmount: 0, remainingAmount: 0, securityDeposit: 0, grandTotal: 0 }
     );
 
+    const rawMethod = String(req.body?.paymentMethod || 'upi_qr').toLowerCase();
+    const isCodAdvance = rawMethod === 'cod' || rawMethod.includes('cash');
+    const effectiveStage = isCodAdvance ? 'advance' : stage;
+
     const amountInRupees =
-      stage === 'advance'
+      effectiveStage === 'advance'
         ? groupPricing.advanceAmount
-        : stage === 'extension'
+        : effectiveStage === 'full'
+        ? groupPricing.grandTotal
+        : effectiveStage === 'extension'
         ? extQuote.extensionAmount
         : pricing.remainingAmount + pricing.securityDeposit;
 
@@ -182,16 +191,13 @@ r.post('/create-order', async (req, res) => {
     let qrId = '';
     let qrImageUrl = '';
     let qrLimitation = '';
-    const rawMethod = String(req.body?.paymentMethod || 'upi_qr').toLowerCase();
-    if (rawMethod === 'cod' || rawMethod.includes('cash')) {
-      return res.status(400).json({ message: 'Cash on Delivery does not use online payment orders. Use /bookings/:id/confirm-cod.' });
-    }
+    const merchantUpi = String(process.env.STYLEZORA_UPI_ID || 'rajyadav3669@nyes').trim();
 
     const expectedPaise = Math.round(amountInRupees * 100);
     const expiresAtIso = new Date(Date.now() + 15 * 60 * 1000).toISOString();
     const closeByUnix = Math.floor(Date.now() / 1000) + 15 * 60;
 
-    if (rawMethod === 'upi_qr') {
+    if (rawMethod === 'upi_qr' || isCodAdvance) {
       if (hasRazorpay()) {
         try {
           const keyId = process.env.RAZORPAY_KEY_ID.trim();
@@ -229,7 +235,6 @@ r.post('/create-order', async (req, res) => {
       }
 
       if (!qrImageUrl) {
-        const merchantUpi = String(process.env.STYLEZORA_UPI_ID || 'rajyadav3669@nyes').trim();
         const upiUri = `upi://pay?pa=${encodeURIComponent(merchantUpi)}&pn=${encodeURIComponent('STYLEZORA')}&am=${amountInRupees.toFixed(2)}&cu=INR&tr=${encodeURIComponent(orderId)}&tn=${encodeURIComponent(`STYLEZORA ${booking.id}`)}`;
         qrImageUrl = await QRCode.toDataURL(upiUri, { width: 280, margin: 2 });
         gateway = 'upi_qr_intent';
@@ -270,6 +275,7 @@ r.post('/create-order', async (req, res) => {
       orderId,
       qrId,
       qrImageUrl,
+      upiId: merchantUpi,
       bookingId: booking.id,
       orderGroupId: booking.orderGroupId || '',
       groupBookingIds: siblings.map((s) => s.id),
@@ -294,6 +300,7 @@ r.post('/create-order', async (req, res) => {
       orderId,
       qrId,
       qrImageUrl,
+      upiId: merchantUpi,
       qrLimitation,
       bookingId: booking.id,
       orderGroupId: booking.orderGroupId || '',
@@ -308,7 +315,7 @@ r.post('/create-order', async (req, res) => {
       expiresAt: expiresAtIso,
       gateway,
       razorpayKeyId,
-      pricing: stage === 'advance' ? groupPricing : pricing,
+      pricing: (stage === 'advance' || stage === 'full') ? groupPricing : pricing,
     });
   } catch (err) {
     res.status(500).json({ message: err.message || 'Could not initiate payment order' });
@@ -448,7 +455,7 @@ r.post('/verify', async (req, res) => {
 
   if (!Array.isArray(db.transactions)) db.transactions = [];
 
-  if (stage === 'advance') {
+  if (stage === 'advance' || stage === 'full') {
     const targetIds =
       Array.isArray(orderRec.groupBookingIds) && orderRec.groupBookingIds.length > 0
         ? orderRec.groupBookingIds
@@ -461,7 +468,10 @@ r.post('/verify', async (req, res) => {
       const tp = tb.pricing || computeBookingPricing(tb.items);
       tb.pricing = tp;
       if (!tb.paymentSummary) tb.paymentSummary = {};
-      const tbComm = Math.round(tp.advanceAmount * rate);
+      const rentalPaid = stage === 'full' ? tp.totalPayable : tp.advanceAmount;
+      const depositPaid = stage === 'full' ? tp.securityDeposit : 0;
+      const totalTxnAmt = stage === 'full' ? tp.grandTotal : tp.advanceAmount;
+      const tbComm = Math.round(rentalPaid * rate);
       db.transactions.unshift({
         id: 'TXN-' + Math.floor(1000 + Math.random() * 9000),
         bookingId: tb.id,
@@ -473,11 +483,11 @@ r.post('/verify', async (req, res) => {
         customerEmail: tb.customer?.email || '',
         vendorEmail: tb.vendorEmail || '',
         method: String(method || 'UPI / Online'),
-        amount: tp.advanceAmount,
-        rentalComponent: tp.advanceAmount,
-        depositComponent: 0,
+        amount: totalTxnAmt,
+        rentalComponent: rentalPaid,
+        depositComponent: depositPaid,
         commission: tbComm,
-        netPayout: Math.max(0, tp.advanceAmount - tbComm),
+        netPayout: Math.max(0, rentalPaid - tbComm),
         status: 'Paid',
         createdAt: new Date().toISOString(),
       });
@@ -485,6 +495,13 @@ r.post('/verify', async (req, res) => {
       tb.paymentSummary.advanceAmountPaid = tp.advanceAmount;
       tb.paymentSummary.advancePaidAt = new Date().toISOString();
       tb.paymentSummary.advanceMethod = method;
+      if (stage === 'full') {
+        tb.paymentSummary.remainingStatus = 'Paid';
+        tb.paymentSummary.remainingAmountPaid = tp.remainingAmount;
+        tb.paymentSummary.depositStatus = 'Paid';
+        tb.paymentSummary.depositAmountPaid = tp.securityDeposit;
+        tb.paymentSummary.fullPaidAt = new Date().toISOString();
+      }
       tb.paymentStatus = 'PAID';
       tb.status = 'CONFIRMED';
       tb.deliveryStatus = tb.deliveryStatus || 'PENDING';
@@ -493,10 +510,18 @@ r.post('/verify', async (req, res) => {
       notifyBookingParticipants(tb, {
         type: 'BOOKING_CONFIRMED',
         title: `Booking ${tb.id} Confirmed`,
-        customerMsg: `20% advance (₹${tp.advanceAmount}) verified. Your booking ${tb.id} is confirmed.`,
+        customerMsg:
+          stage === 'full'
+            ? `Full payment (₹${tp.grandTotal}) verified. Your booking ${tb.id} is confirmed.`
+            : `20% advance (₹${tp.advanceAmount}) verified. Your booking ${tb.id} is confirmed.`,
         vendorMsg: `New confirmed booking ${tb.id} from ${tb.customer?.name || 'Customer'}. Please review & accept.`,
       });
-      logAudit({ email: tb.customer?.email || 'customer', role: 'customer' }, 'ADVANCE_PAID', tb.id, `₹${tp.advanceAmount} (20%)`);
+      logAudit(
+        { email: tb.customer?.email || 'customer', role: 'customer' },
+        stage === 'full' ? 'FULL_PAYMENT_PAID' : 'ADVANCE_PAID',
+        tb.id,
+        stage === 'full' ? `₹${tp.grandTotal} (Full Pay + Deposit)` : `₹${tp.advanceAmount} (20%)`
+      );
     }
     save();
     return res.json({
@@ -657,38 +682,187 @@ r.get('/qr-status/:orderId', async (req, res) => {
   });
 });
 
+// Customer Submits 12-Digit UPI UTR Reference (Marks PENDING_VERIFICATION, never auto-confirms)
+r.post('/submit-utr', (req, res) => {
+  const { orderId, utrRef } = req.body || {};
+  const cleanUtr = String(utrRef || '').replace(/[^a-zA-Z0-9]/g, '').trim();
+  if (!orderId || cleanUtr.length < 6) {
+    return res.status(400).json({ message: 'Enter a valid UPI UTR / Transaction Reference (min 6 characters)' });
+  }
+  const orderRec = (db.paymentOrders || []).find((o) => o.orderId === orderId);
+  if (!orderRec) return res.status(404).json({ message: 'Payment order not found' });
+  if (orderRec.status === 'Paid') return res.status(409).json({ message: 'Order is already paid' });
+  if (orderRec.expiresAt && Date.now() > new Date(orderRec.expiresAt).getTime()) {
+    return res.status(400).json({ message: 'QR expired. Please regenerate a new QR.' });
+  }
+  const duplicate = (db.paymentOrders || []).find(
+    (o) => o.orderId !== orderId && o.status === 'Paid' && String(o.paymentId || '').toLowerCase() === cleanUtr.toLowerCase()
+  );
+  if (duplicate) {
+    return res.status(409).json({ message: 'This UPI UTR reference has already been used for another order.' });
+  }
+
+  orderRec.utrNumber = cleanUtr;
+  orderRec.utrSubmittedAt = new Date().toISOString();
+  orderRec.status = 'UTR_SUBMITTED';
+
+  const booking = (db.bookings || []).find((b) => b.id === orderRec.bookingId);
+  if (booking) {
+    booking.utrNumber = cleanUtr;
+    booking.latestOrderId = orderRec.orderId;
+    booking.paymentStatus = 'PENDING_VERIFICATION';
+    logAudit({ email: booking.customer?.email || 'customer', role: 'customer' }, 'UPI_UTR_SUBMITTED', booking.id, `Order ${orderId} UTR ${cleanUtr}`);
+  }
+  save();
+  res.json({
+    ok: true,
+    status: 'UTR_SUBMITTED',
+    utrNumber: cleanUtr,
+    message: `UTR ${cleanUtr} submitted! Waiting for Admin verification.`,
+  });
+});
+
+function markOrderVerifiedAndConfirmBooking({ orderRec, booking, txnRef, method }) {
+  const stage = orderRec.stage || 'full';
+  const rate = Number(db.settings?.commissionRate ?? 10) / 100;
+  orderRec.status = 'Paid';
+  orderRec.utrNumber = txnRef;
+  orderRec.paymentId = txnRef;
+  orderRec.actualPaidAmount = Number(orderRec.amount || 0);
+  orderRec.paidAt = new Date().toISOString();
+
+  const ids =
+    Array.isArray(orderRec.groupBookingIds) && orderRec.groupBookingIds.length
+      ? orderRec.groupBookingIds
+      : [booking.id];
+  const targetBookings = ids
+    .map((id) => (db.bookings || []).find((b) => b.id === id))
+    .filter(Boolean);
+  if (!targetBookings.length) targetBookings.push(booking);
+
+  if (!Array.isArray(db.transactions)) db.transactions = [];
+
+  for (const tb of targetBookings) {
+    const tp = tb.pricing || computeBookingPricing(tb.items);
+    tb.pricing = tp;
+    if (!tb.paymentSummary) tb.paymentSummary = {};
+    const rentalPaid = stage === 'full' ? tp.totalPayable : tp.advanceAmount;
+    const depositPaid = stage === 'full' ? tp.securityDeposit : 0;
+    const totalTxnAmt = stage === 'full' ? tp.grandTotal : tp.advanceAmount;
+    const tbComm = Math.round(rentalPaid * rate);
+
+    const alreadyHasTxn = db.transactions.some(
+      (t) => t.bookingId === tb.id && t.orderId === orderRec.orderId && t.status === 'Paid'
+    );
+    if (!alreadyHasTxn) {
+      db.transactions.unshift({
+        id: 'TXN-' + Math.floor(1000 + Math.random() * 9000),
+        bookingId: tb.id,
+        orderGroupId: tb.orderGroupId || '',
+        orderId: orderRec.orderId,
+        gatewayRef: txnRef,
+        stage,
+        customer: tb.customer?.name || 'Customer',
+        customerEmail: tb.customer?.email || '',
+        vendorEmail: tb.vendorEmail || '',
+        method: String(method || 'UPI QR (UTR Verified)'),
+        amount: totalTxnAmt,
+        rentalComponent: rentalPaid,
+        depositComponent: depositPaid,
+        commission: tbComm,
+        netPayout: Math.max(0, rentalPaid - tbComm),
+        status: 'Paid',
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    tb.paymentSummary.advanceStatus = 'Paid';
+    tb.paymentSummary.advanceAmountPaid = tp.advanceAmount;
+    tb.paymentSummary.advancePaidAt = new Date().toISOString();
+    tb.paymentSummary.advanceMethod = method;
+    if (stage === 'full') {
+      tb.paymentSummary.remainingStatus = 'Paid';
+      tb.paymentSummary.remainingAmountPaid = tp.remainingAmount;
+      tb.paymentSummary.depositStatus = 'Paid';
+      tb.paymentSummary.depositAmountPaid = tp.securityDeposit;
+      tb.paymentSummary.fullPaidAt = new Date().toISOString();
+    }
+    tb.utrNumber = txnRef;
+    tb.paymentMethod = String(method || tb.paymentMethod || 'UPI QR (UTR Verified)');
+    tb.paymentStatus = 'PAID';
+    tb.status = 'CONFIRMED';
+    tb.deliveryStatus = tb.deliveryStatus || 'PENDING';
+    tb.returnStatus = tb.returnStatus || 'NONE';
+    confirmInventoryReservation(tb.id);
+    notifyBookingParticipants(tb, {
+      type: 'BOOKING_CONFIRMED',
+      title: `Booking ${tb.id} Confirmed`,
+      customerMsg:
+        stage === 'full'
+          ? `Full payment (₹${tp.grandTotal}) verified via UTR ${txnRef}. Your booking ${tb.id} is confirmed.`
+          : `20% advance (₹${tp.advanceAmount}) verified via UTR ${txnRef}. Your booking ${tb.id} is confirmed.`,
+      vendorMsg: `New confirmed booking ${tb.id} from ${tb.customer?.name || 'Customer'}. Please review & accept.`,
+    });
+  }
+
+  return { booking: targetBookings[0] || booking, bookings: targetBookings };
+}
+
 // Admin-Only UTR Verification for Offline UPI QR
 r.post('/admin-verify-utr', auth, (req, res) => {
   if (req.user?.role !== 'admin') {
     return res.status(403).json({ message: 'Only admin can manually verify UPI UTRs' });
   }
-  const { orderId, utrRef } = req.body || {};
-  const orderRec = (db.paymentOrders || []).find((o) => o.orderId === orderId);
-  if (!orderRec) return res.status(404).json({ message: 'Order not found' });
-  if (orderRec.status === 'Paid') return res.status(409).json({ message: 'Order already paid' });
-  if (orderRec.expiresAt && Date.now() > new Date(orderRec.expiresAt).getTime()) {
-    return res.status(400).json({ message: 'Expired QR order cannot be verified' });
-  }
-  if (!utrRef || String(utrRef).trim().length < 6) {
-    return res.status(400).json({ message: 'Valid UTR reference required' });
-  }
-  const booking = (db.bookings || []).find((b) => b.id === orderRec.bookingId);
+  const { orderId, bookingId, utrRef } = req.body || {};
+  let orderRec =
+    (orderId && (db.paymentOrders || []).find((o) => o.orderId === orderId)) ||
+    (bookingId && (db.paymentOrders || []).find((o) => o.bookingId === bookingId && o.status !== 'Paid'));
+  const booking =
+    (orderRec && (db.bookings || []).find((b) => b.id === orderRec.bookingId)) ||
+    (bookingId && (db.bookings || []).find((b) => b.id === bookingId));
   if (!booking) return res.status(404).json({ message: 'Booking not found' });
 
-  orderRec.status = 'Paid';
+  const cleanUtr = String(utrRef || orderRec?.utrNumber || booking.utrNumber || '').trim();
+  if (cleanUtr.length < 6) {
+    return res.status(400).json({ message: 'Valid UTR reference (min 6 chars) required' });
+  }
+
+  if (!orderRec) {
+    const pricing = booking.pricing || computeBookingPricing(booking.items);
+    const isCod = String(booking.paymentMethod || '').toLowerCase().includes('cod');
+    const stage = isCod ? 'advance' : 'full';
+    const amt = isCod ? pricing.advanceAmount : pricing.grandTotal;
+    orderRec = {
+      orderId: 'ORD-' + crypto.randomBytes(5).toString('hex').toUpperCase(),
+      bookingId: booking.id,
+      orderGroupId: booking.orderGroupId || '',
+      groupBookingIds: [booking.id],
+      stage,
+      preferredMethod: isCod ? 'cod' : 'upi_qr',
+      amount: amt,
+      expectedPaise: Math.round(amt * 100),
+      currency: 'INR',
+      gateway: 'upi_qr_intent',
+      status: 'UTR_SUBMITTED',
+      utrNumber: cleanUtr,
+      createdAt: new Date().toISOString(),
+    };
+    if (!Array.isArray(db.paymentOrders)) db.paymentOrders = [];
+    db.paymentOrders.unshift(orderRec);
+  }
+
+  if (orderRec.status === 'Paid') return res.status(409).json({ message: 'Order already paid' });
+
+  const result = markOrderVerifiedAndConfirmBooking({
+    orderRec,
+    booking,
+    txnRef: cleanUtr,
+    method: 'UPI QR (UTR Verified)',
+  });
   orderRec.gatewayVerificationStatus = 'ADMIN_UTR_VERIFIED';
-  orderRec.actualPaidAmount = orderRec.amount;
-  orderRec.paymentId = String(utrRef).trim();
-  orderRec.paidAt = new Date().toISOString();
-  booking.paymentStatus = 'PAID';
-  booking.status = 'CONFIRMED';
-  if (!booking.paymentSummary) booking.paymentSummary = {};
-  booking.paymentSummary.advanceStatus = 'Paid';
-  booking.paymentSummary.advanceAmountPaid = orderRec.amount;
-  confirmInventoryReservation(booking.id);
-  logAudit(req.user, 'ADMIN_UTR_VERIFIED', booking.id, `Order ${orderId} UTR ${utrRef}`);
+  logAudit(req.user, 'ADMIN_UTR_VERIFIED', booking.id, `Order ${orderRec.orderId} UTR ${cleanUtr}`);
   save();
-  res.json({ ok: true, booking, order: orderRec });
+  res.json({ ok: true, booking: result.booking, bookings: result.bookings, order: orderRec });
 });
 
 // Razorpay Webhook Verification (Idempotent, Signature + Amount + Currency Checked)

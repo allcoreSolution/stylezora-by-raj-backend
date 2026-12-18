@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { db, save, logAudit, products } from '../data/store.js';
 import { auth } from '../middleware/auth.js';
 import { sendEmail } from '../services/email.js';
+import { MASTER_CATEGORIES, OCCASION_COLLECTIONS, PRODUCT_FILTERS_META } from '../data/masterCatalogue.js';
 import { computeBookingPricing } from './payments.js';
 import {
   computeEndDate,
@@ -105,7 +106,27 @@ const visible = (u) => {
 };
 
 // Public products list
-r.get('/products', (req, res) => res.json(db.products || products));
+r.get('/products', (req, res) => {
+  const list = (db.products || products).map((p) => {
+    const safePrice = Number.isFinite(Number(p.price)) && Number(p.price) > 0 ? Number(p.price) : 999;
+    return {
+      ...p,
+      price: safePrice,
+      mrp: Number.isFinite(Number(p.mrp)) && Number(p.mrp) >= safePrice ? Number(p.mrp) : safePrice * 3,
+      stock: Number.isFinite(Number(p.stock)) ? Number(p.stock) : 5,
+    };
+  });
+  res.json(list);
+});
+r.get('/categories', (req, res) =>
+  res.json({
+    categories: (db.categories || MASTER_CATEGORIES).filter((c) => c.active !== false),
+    allCategories: db.categories || MASTER_CATEGORIES,
+    occasions: db.occasions || OCCASION_COLLECTIONS,
+    filters: PRODUCT_FILTERS_META,
+    categoryRequests: db.categoryRequests || [],
+  })
+);
 
 // Create booking (Self-Service or Partner-Assisted, starts in Pending Payment until 20% Advance is verified)
 r.post('/bookings', (req, res) => {
@@ -1238,9 +1259,15 @@ r.post('/products', auth, (req, res) => {
   const {
     name,
     category,
+    mainCategory,
+    subcategory,
+    productType,
+    collection,
     price,
     mrp,
     sizes,
+    colors,
+    color,
     days,
     image,
     gallery,
@@ -1248,6 +1275,8 @@ r.post('/products', auth, (req, res) => {
     stock,
     desc,
     gender,
+    ageGroup,
+    condition,
     occasion,
     fabric,
     deposit,
@@ -1256,24 +1285,55 @@ r.post('/products', auth, (req, res) => {
   if (!name || !price || !category) {
     return res.status(400).json({ message: 'Provide name, category, and price' });
   }
-  const currentProducts = db.products || products;
+  // Rental Business Rule: Used consumable makeup/skincare cannot be rented
+  const isConsumable = /\b(face makeup|eye makeup|lip makeup|lipstick|mascara|cream|serum|foundation|primer)\b/i.test(
+    `${mainCategory || ''} ${subcategory || ''} ${category || ''} ${productType || ''} ${name || ''}`
+  );
+  const isSealedAddon = Boolean(req.body?.isSealedAddon) || /sealed/i.test(`${name} ${desc || ''}`);
+  if (isConsumable && String(condition || 'New') !== 'New' && !isSealedAddon) {
+    return res.status(400).json({
+      message: 'Used consumable makeup and skincare products cannot be offered for rental. Only sealed, unused add-ons or sanitized reusable tools/equipment are allowed.',
+    });
+  }
+  if (req.user.role === 'vendor') {
+    const activeCats = (db.categories || MASTER_CATEGORIES).filter((c) => c.active !== false);
+    const catMatch = activeCats.some(
+      (c) =>
+        c.name.toLowerCase() === String(mainCategory || category).trim().toLowerCase() ||
+        (c.subcategories || []).some((s) => s.name.toLowerCase() === String(category).trim().toLowerCase())
+    );
+    if (activeCats.length > 0 && !catMatch) {
+      return res.status(400).json({
+        message: `Category "${category}" is not an active Master Category. Request approval from Admin first.`,
+      });
+    }
+  }
+  const unitPrice = Number(price);
   const newProduct = {
     id: Date.now(),
     name: String(name).trim(),
     category: String(category).trim(),
-    price: Number(price),
-    mrp: Number(mrp || Number(price) * 3),
+    mainCategory: String(mainCategory || category).trim(),
+    subcategory: String(subcategory || '').trim(),
+    productType: String(productType || '').trim(),
+    collection: String(collection || (occasion ? `${occasion} Collection` : 'Curated Collection')).trim(),
+    price: unitPrice,
+    mrp: Number(mrp || unitPrice * 3),
     days: String(days || '3 days'),
     sizes: Array.isArray(sizes) && sizes.length ? sizes : ['S', 'M', 'L', 'XL'],
+    colors: Array.isArray(colors) && colors.length ? colors : [String(color || 'Classic')],
+    color: String(color || (Array.isArray(colors) && colors[0]) || 'Classic'),
     image: String(image || 'https://images.unsplash.com/photo-1595777457583-95e059d581b8?w=900'),
     gallery: Array.isArray(gallery) ? gallery.slice(0, 3) : [],
     tag: String(tag || 'New Arrival'),
     stock: Number(stock ?? 5),
     desc: String(desc || 'Designer luxury rental piece for special occasions.'),
     gender: String(gender || 'Women'),
+    ageGroup: String(ageGroup || 'Adults'),
+    condition: String(condition || 'New'),
     occasion: String(occasion || 'Wedding'),
     fabric: String(fabric || ''),
-    deposit: Number(deposit ?? 0),
+    deposit: Number(deposit ?? Math.round(unitPrice * 0.2)),
     featured: Boolean(featured),
     vendorEmail: req.user.email,
     addedBy: req.user.email,
@@ -1301,17 +1361,67 @@ r.put('/products/:id', auth, (req, res) => {
     return res.status(403).json({ message: 'You can only edit your own boutique outfits' });
   }
 
-  const { name, category, price, mrp, sizes, days, image, tag, stock, desc } = req.body || {};
-  if (name !== undefined) p.name = String(name).trim();
-  if (category !== undefined) p.category = String(category).trim();
-  if (price !== undefined) p.price = Number(price);
-  if (mrp !== undefined) p.mrp = Number(mrp);
+  const {
+    name,
+    category,
+    mainCategory,
+    subcategory,
+    productType,
+    price,
+    mrp,
+    sizes,
+    days,
+    image,
+    gallery,
+    tag,
+    stock,
+    desc,
+    gender,
+    ageGroup,
+    condition,
+    occasion,
+    color,
+    deposit,
+    featured,
+    active,
+  } = req.body || {};
+
+  if (price !== undefined && price !== '') {
+    const parsedPrice = Number(price);
+    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+      return res.status(400).json({ message: 'Valid positive rental price is required' });
+    }
+    p.price = parsedPrice;
+    if (deposit === undefined) p.deposit = Math.round(parsedPrice * 0.2);
+    if ((mrp === undefined || mrp === '') && Number(p.mrp || 0) < parsedPrice) {
+      p.mrp = parsedPrice * 3;
+    }
+  }
+  if (mrp !== undefined && mrp !== '') {
+    const parsedMrp = Number(mrp);
+    if (Number.isFinite(parsedMrp) && parsedMrp > 0) p.mrp = parsedMrp;
+  }
+  if (name !== undefined && String(name).trim()) p.name = String(name).trim();
+  if (category !== undefined && String(category).trim()) p.category = String(category).trim();
+  if (mainCategory !== undefined && String(mainCategory).trim()) p.mainCategory = String(mainCategory).trim();
+  if (subcategory !== undefined) p.subcategory = String(subcategory).trim();
+  if (productType !== undefined) p.productType = String(productType).trim();
   if (days !== undefined) p.days = String(days);
-  if (sizes !== undefined && Array.isArray(sizes)) p.sizes = sizes;
-  if (image !== undefined) p.image = String(image);
+  if (sizes !== undefined && Array.isArray(sizes) && sizes.length) p.sizes = sizes;
+  if (image !== undefined && String(image).trim()) p.image = String(image).trim();
+  if (gallery !== undefined && Array.isArray(gallery)) p.gallery = gallery.slice(0, 3);
   if (tag !== undefined) p.tag = String(tag);
-  if (stock !== undefined) p.stock = Number(stock);
+  if (stock !== undefined && stock !== '' && Number.isFinite(Number(stock))) p.stock = Math.max(0, Number(stock));
   if (desc !== undefined) p.desc = String(desc);
+  if (gender !== undefined) p.gender = String(gender);
+  if (ageGroup !== undefined) p.ageGroup = String(ageGroup);
+  if (condition !== undefined) p.condition = String(condition);
+  if (occasion !== undefined) p.occasion = String(occasion);
+  if (color !== undefined) p.color = String(color);
+  if (deposit !== undefined && deposit !== '' && Number.isFinite(Number(deposit))) p.deposit = Math.max(0, Number(deposit));
+  if (featured !== undefined) p.featured = Boolean(featured);
+  if (active !== undefined) p.active = Boolean(active);
+  p.updatedAt = new Date().toISOString();
 
   logAudit(req.user, 'PRODUCT_UPDATED', p.name, `ID ${p.id}`);
   save();
@@ -1845,18 +1955,22 @@ const requireAdminOrVendor = (req, res, next) => {
   next();
 };
 
-r.post('/categories', auth, requireAdminOrVendor, (req, res) => {
-  const { name, desc = '', image = '', featured = false, badge = '' } = req.body || {};
+r.post('/categories', auth, requireAdmin, (req, res) => {
+  const { name, desc = '', image = '', featured = false, badge = '', subcategories = [], gender = 'Unisex', ageGroup = 'All Ages' } = req.body || {};
   if (!name?.trim()) return res.status(400).json({ message: 'Category name is required' });
   const item = {
     id: 'c-' + Date.now(),
     name: name.trim(),
+    slug: name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+    gender: String(gender),
+    ageGroup: String(ageGroup),
     count: 0,
     active: true,
     desc: String(desc).trim(),
     image: String(image || '').trim(),
     featured: Boolean(featured),
     badge: String(badge || '').trim(),
+    subcategories: Array.isArray(subcategories) ? subcategories : [],
   };
   db.categories.unshift(item);
   logAudit(req.user, 'CATEGORY_CREATED', item.name);
@@ -1864,28 +1978,79 @@ r.post('/categories', auth, requireAdminOrVendor, (req, res) => {
   res.status(201).json(item);
 });
 
-r.patch('/categories/:id', auth, requireAdminOrVendor, (req, res) => {
+r.patch('/categories/:id', auth, requireAdmin, (req, res) => {
   const item = (db.categories || []).find((c) => c.id === req.params.id);
   if (!item) return res.status(404).json({ message: 'Category not found' });
-  const { name, desc, active, image, featured, badge } = req.body || {};
+  const { name, desc, active, image, featured, badge, subcategories } = req.body || {};
   if (name !== undefined) item.name = String(name).trim();
   if (desc !== undefined) item.desc = String(desc).trim();
   if (active !== undefined) item.active = Boolean(active);
   if (image !== undefined) item.image = String(image).trim();
   if (featured !== undefined) item.featured = Boolean(featured);
   if (badge !== undefined) item.badge = String(badge).trim();
-  logAudit(req.user, 'CATEGORY_UPDATED', item.name);
+  if (Array.isArray(subcategories)) item.subcategories = subcategories;
+  logAudit(req.user, 'CATEGORY_UPDATED', item.name, `active=${item.active}`);
   save();
   res.json(item);
 });
 
-r.delete('/categories/:id', auth, requireAdminOrVendor, (req, res) => {
+r.delete('/categories/:id', auth, requireAdmin, (req, res) => {
   const idx = (db.categories || []).findIndex((c) => c.id === req.params.id);
   if (idx === -1) return res.status(404).json({ message: 'Category not found' });
   const [removed] = db.categories.splice(idx, 1);
   logAudit(req.user, 'CATEGORY_DELETED', removed.name);
   save();
   res.json({ id: removed.id });
+});
+
+// Vendor Category Approval Request (cannot publish directly)
+r.post('/categories/request', auth, requireAdminOrVendor, (req, res) => {
+  const { name, parentCategory = '', productTypes = [], reason = '' } = req.body || {};
+  if (!name?.trim()) return res.status(400).json({ message: 'Requested category/subcategory name is required' });
+  if (!Array.isArray(db.categoryRequests)) db.categoryRequests = [];
+  const reqItem = {
+    id: 'CREQ-' + Date.now(),
+    name: String(name).trim(),
+    parentCategory: String(parentCategory).trim(),
+    productTypes: Array.isArray(productTypes) ? productTypes : String(productTypes || '').split(',').map((s) => s.trim()).filter(Boolean),
+    reason: String(reason || '').trim(),
+    requestedBy: req.user.email,
+    status: 'Pending Approval',
+    createdAt: new Date().toISOString(),
+  };
+  db.categoryRequests.unshift(reqItem);
+  logAudit(req.user, 'CATEGORY_REQUESTED', reqItem.name, reqItem.parentCategory || 'New Master Category');
+  save();
+  res.status(201).json(reqItem);
+});
+
+r.patch('/categories/request/:id', auth, requireAdmin, (req, res) => {
+  const reqItem = (db.categoryRequests || []).find((r) => r.id === req.params.id);
+  if (!reqItem) return res.status(404).json({ message: 'Category request not found' });
+  const decision = String(req.body?.status || 'Approved');
+  reqItem.status = decision;
+  reqItem.reviewedBy = req.user.email;
+  reqItem.reviewedAt = new Date().toISOString();
+  if (decision === 'Approved') {
+    if (reqItem.parentCategory) {
+      const parent = (db.categories || []).find((c) => c.name.toLowerCase() === reqItem.parentCategory.toLowerCase());
+      if (parent) {
+        if (!Array.isArray(parent.subcategories)) parent.subcategories = [];
+        parent.subcategories.push({ name: reqItem.name, productTypes: reqItem.productTypes || [] });
+      }
+    } else {
+      db.categories.push({
+        id: 'c-' + Date.now(),
+        name: reqItem.name,
+        slug: reqItem.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        active: true,
+        subcategories: reqItem.productTypes?.length ? [{ name: 'General', productTypes: reqItem.productTypes }] : [],
+      });
+    }
+  }
+  logAudit(req.user, 'CATEGORY_REQUEST_REVIEWED', reqItem.name, decision);
+  save();
+  res.json(reqItem);
 });
 
 // Vendors CRUD
@@ -1909,10 +2074,24 @@ r.post('/vendors', auth, requireAdmin, (req, res) => {
 r.patch('/vendors/:id', auth, requireAdmin, (req, res) => {
   const item = (db.vendors || []).find((v) => v.id === req.params.id);
   if (!item) return res.status(404).json({ message: 'Vendor not found' });
-  if (req.body?.status) item.status = String(req.body.status);
-  logAudit(req.user, 'VENDOR_STATUS', item.name, item.status);
+  const { name, city, status, rating, outfits } = req.body || {};
+  if (name !== undefined && String(name).trim()) item.name = String(name).trim();
+  if (city !== undefined && String(city).trim()) item.city = String(city).trim();
+  if (status !== undefined) item.status = String(status);
+  if (rating !== undefined && Number.isFinite(Number(rating))) item.rating = Number(rating);
+  if (outfits !== undefined && Number.isFinite(Number(outfits))) item.outfits = Number(outfits);
+  logAudit(req.user, 'VENDOR_UPDATED', item.name, `${item.city} · ${item.status}`);
   save();
   res.json(item);
+});
+
+r.delete('/vendors/:id', auth, requireAdmin, (req, res) => {
+  const idx = (db.vendors || []).findIndex((v) => v.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ message: 'Vendor not found' });
+  const [removed] = db.vendors.splice(idx, 1);
+  logAudit(req.user, 'VENDOR_DELETED', removed.name);
+  save();
+  res.json({ id: removed.id });
 });
 
 // Coupons CRUD (Admin & Vendor)
@@ -2129,6 +2308,43 @@ r.patch('/settlements/:id', auth, requireAdmin, (req, res) => {
   res.json(item);
 });
 
+// Public Contact Us -> Support Ticket (visible in Admin / Portal Support Tickets)
+r.post('/contact', (req, res) => {
+  const {
+    name = '',
+    email = '',
+    phone = '',
+    topic = 'Booking & Delivery Support',
+    bookingId = '',
+    message = '',
+  } = req.body || {};
+  if (!String(name).trim() || !String(email).trim() || !String(message).trim()) {
+    return res.status(400).json({ message: 'Name, email, and message are required' });
+  }
+  const cleanTopic = String(topic || 'Support').trim();
+  const refPart = bookingId ? ` [${String(bookingId).trim()}]` : '';
+  const item = {
+    id: 'SZ-SUP-' + Math.floor(1000 + Math.random() * 9000),
+    customer: `${String(name).trim()} (${String(email).trim()})`,
+    customerName: String(name).trim(),
+    email: String(email).trim(),
+    phone: String(phone || '').trim(),
+    topic: cleanTopic,
+    bookingId: String(bookingId || '').trim(),
+    subject: `${cleanTopic}${refPart}: ${String(message).trim().slice(0, 120)}`,
+    message: String(message).trim(),
+    priority: /damage|refund|urgent|payment/i.test(`${cleanTopic} ${message}`) ? 'High' : 'Medium',
+    status: 'Open',
+    source: 'Contact Form',
+    createdAt: new Date().toISOString(),
+  };
+  if (!Array.isArray(db.tickets)) db.tickets = [];
+  db.tickets.unshift(item);
+  logAudit({ email: String(email).trim(), role: 'customer' }, 'CONTACT_SUBMITTED', item.id, item.subject);
+  save();
+  res.status(201).json(item);
+});
+
 // Support Tickets
 r.post('/tickets', auth, (req, res) => {
   const { customer = 'Customer', subject, priority = 'Medium' } = req.body || {};
@@ -2242,13 +2458,28 @@ r.get('/reviews', (req, res) => {
 });
 
 r.post('/reviews', (req, res) => {
-  const { productId, productName = 'Designer Look', customer = 'Customer', rating = 5, comment = '' } = req.body || {};
+  const {
+    productId,
+    productName = 'Designer Look',
+    productImage = '',
+    customer = 'Customer',
+    customerEmail = '',
+    city = '',
+    occasion = 'Wedding',
+    rating = 5,
+    comment = '',
+  } = req.body || {};
   if (!comment?.trim()) return res.status(400).json({ message: 'Review comment is required' });
+  const prod = (db.products || products).find((p) => Number(p.id) === Number(productId));
   const item = {
     id: 'REV-' + Math.floor(100 + Math.random() * 899),
     productId: Number(productId || 0),
-    productName: String(productName).trim(),
+    productName: String(productName || prod?.name || 'Designer Look').trim(),
+    productImage: String(productImage || prod?.image || ''),
     customer: String(customer).trim(),
+    customerEmail: String(customerEmail || '').trim(),
+    city: String(city || '').trim(),
+    occasion: String(occasion || 'Wedding').trim(),
     rating: Math.min(5, Math.max(1, Number(rating) || 5)),
     comment: String(comment).trim(),
     reply: '',
