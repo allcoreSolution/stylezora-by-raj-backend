@@ -375,13 +375,20 @@ r.get('/track/:id', (req, res) => {
     orderGroupId: b.orderGroupId || null,
     groupOrders,
     status: b.status,
+    deliveryStatus: b.deliveryStatus || 'PENDING',
+    paymentStatus: b.paymentStatus || 'PENDING',
+    paymentSummary: b.paymentSummary || null,
+    pricing: b.pricing || null,
+    utrNumber: b.utrNumber || '',
     total: b.total,
     createdAt: b.createdAt,
+    updatedAt: b.updatedAt || b.createdAt,
     deliverySlot: b.deliverySlot || 'Morning (9 AM – 1 PM)',
     paymentMethod: b.paymentMethod || 'UPI / Card',
     occasionNote: b.occasionNote || '',
     customer: {
       name: b.customer?.name || '',
+      address: b.customer?.address || '',
       city: b.customer?.city || '',
       state: b.customer?.state || '',
       pin: b.customer?.pin || '',
@@ -393,11 +400,16 @@ r.get('/track/:id', (req, res) => {
       size: i.size || 'M',
       rental: i.rental || '3 days',
       startDate: i.startDate || '',
+      endDate: i.endDate || '',
       price: i.price || 0,
       qty: i.qty || 1,
     })),
-    returnStatus: returnInfo?.status || null,
+    returnStatus: returnInfo?.status || b.returnStatus || null,
     deliveryOtp: b.deliveryOtp || null,
+    returnOtp: b.returnOtp || null,
+    deliveryPartner: b.deliveryPartner || null,
+    inspection: b.inspection || null,
+    timeline: Array.isArray(b.timeline) ? b.timeline : [],
   });
 });
 
@@ -2379,6 +2391,92 @@ r.delete('/tickets/:id', auth, requireAdmin, (req, res) => {
   logAudit(req.user, 'TICKET_DELETED', removed.id);
   save();
   res.json({ id: removed.id });
+});
+
+// Unified Bulk Delete across Admin, Vendor & Partner panels
+r.post('/bulk-delete', auth, (req, res) => {
+  const { resource, ids } = req.body || {};
+  const cleanIds = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))];
+  if (!resource || cleanIds.length === 0) {
+    return res.status(400).json({ message: 'Resource and at least one ID are required' });
+  }
+  const role = req.user?.role;
+  const userEmail = String(req.user?.email || '').toLowerCase();
+  const idSet = new Set(cleanIds);
+
+  const adminOnlyMap = {
+    bookings: 'bookings',
+    categories: 'categories',
+    vendors: 'vendors',
+    banners: 'banners',
+    damageReports: 'damageReports',
+    tickets: 'tickets',
+    returns: 'returns',
+    reviews: 'reviews',
+  };
+
+  if (resource === 'products') {
+    if (!['admin', 'vendor'].includes(role)) {
+      return res.status(403).json({ message: 'Not authorized to bulk delete products' });
+    }
+    const list = db.products || [];
+    const removedIds = [];
+    db.products = list.filter((p) => {
+      if (!idSet.has(String(p.id))) return true;
+      if (role === 'vendor') {
+        const owner = String(p.vendorEmail || '').toLowerCase();
+        if (owner && owner !== userEmail) return true;
+      }
+      removedIds.push(p.id);
+      return false;
+    });
+    if (removedIds.length) {
+      logAudit(req.user, 'BULK_DELETE_PRODUCTS', `${removedIds.length} products`, removedIds.join(', '));
+      save();
+    }
+    return res.json({ ok: true, resource, deletedCount: removedIds.length, deletedIds: removedIds });
+  }
+
+  if (resource === 'coupons') {
+    if (!['admin', 'vendor'].includes(role)) {
+      return res.status(403).json({ message: 'Not authorized to bulk delete coupons' });
+    }
+    const list = db.coupons || [];
+    const removedIds = [];
+    db.coupons = list.filter((c) => {
+      if (!idSet.has(String(c.id))) return true;
+      if (role === 'vendor' && String(c.ownerEmail || '').toLowerCase() !== userEmail) return true;
+      removedIds.push(c.id);
+      return false;
+    });
+    if (removedIds.length) {
+      logAudit(req.user, 'BULK_DELETE_COUPONS', `${removedIds.length} coupons`, removedIds.join(', '));
+      save();
+    }
+    return res.json({ ok: true, resource, deletedCount: removedIds.length, deletedIds: removedIds });
+  }
+
+  const key = adminOnlyMap[resource];
+  if (!key) {
+    return res.status(400).json({ message: `Unsupported bulk-delete resource: ${resource}` });
+  }
+  if (role !== 'admin') {
+    return res.status(403).json({ message: `Only admin can bulk delete ${resource}` });
+  }
+  const list = db[key] || [];
+  const removedIds = [];
+  db[key] = list.filter((item) => {
+    if (idSet.has(String(item.id))) {
+      removedIds.push(item.id);
+      return false;
+    }
+    return true;
+  });
+  if (removedIds.length) {
+    logAudit(req.user, `BULK_DELETE_${resource.toUpperCase()}`, `${removedIds.length} ${resource}`, removedIds.join(', '));
+    save();
+  }
+  return res.json({ ok: true, resource, deletedCount: removedIds.length, deletedIds: removedIds });
 });
 
 // Settings & Permissions
