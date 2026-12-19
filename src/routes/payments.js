@@ -149,7 +149,7 @@ r.post('/create-order', async (req, res) => {
     }
 
     const siblings =
-      stage === 'advance' && booking.orderGroupId
+      ['advance', 'full'].includes(stage) && booking.orderGroupId
         ? (db.bookings || []).filter((x) => x.orderGroupId === booking.orderGroupId)
         : [booking];
 
@@ -360,7 +360,7 @@ r.post('/verify', async (req, res) => {
     method = 'UPI / Online',
   } = req.body || {};
 
-  if (!bookingId || !orderId || !['advance', 'final', 'extension'].includes(stage)) {
+  if (!bookingId || !orderId || !['advance', 'full', 'final', 'extension'].includes(stage)) {
     return res.status(400).json({ message: 'Invalid payment verification payload' });
   }
 
@@ -640,6 +640,7 @@ r.get('/qr-status/:orderId', async (req, res) => {
     save();
   }
 
+  let capturedPayment = null;
   if (orderRec.status === 'INITIATED' && orderRec.gateway === 'razorpay_qr' && hasRazorpay()) {
     try {
       const keyId = process.env.RAZORPAY_KEY_ID.trim();
@@ -653,20 +654,7 @@ r.get('/qr-status/:orderId', async (req, res) => {
       const captured = (qrPayData?.items || []).find(
         (p) => p.status === 'captured' && Number(p.amount) === expectedPaise && String(p.currency || '').toUpperCase() === 'INR'
       );
-      if (captured && booking) {
-        orderRec.status = 'Paid';
-        orderRec.gatewayVerificationStatus = 'VERIFIED';
-        orderRec.actualPaidAmount = orderRec.amount;
-        orderRec.paymentId = captured.id;
-        orderRec.paidAt = new Date().toISOString();
-        booking.paymentStatus = 'PAID';
-        booking.status = 'CONFIRMED';
-        if (!booking.paymentSummary) booking.paymentSummary = {};
-        booking.paymentSummary.advanceStatus = 'Paid';
-        booking.paymentSummary.advanceAmountPaid = orderRec.amount;
-        confirmInventoryReservation(booking.id);
-        save();
-      }
+      if (captured && booking) capturedPayment = captured;
     } catch {
       // keep INITIATED
     }
@@ -674,10 +662,11 @@ r.get('/qr-status/:orderId', async (req, res) => {
 
   res.json({
     orderId: orderRec.orderId,
-    status: orderRec.status,
-    paymentStatus: booking?.paymentStatus || orderRec.status,
+    status: capturedPayment ? 'Captured' : orderRec.status,
+    paymentStatus: capturedPayment ? 'CAPTURED' : booking?.paymentStatus || orderRec.status,
     bookingStatus: booking?.status || 'PENDING_PAYMENT',
     expiresAt: orderRec.expiresAt || null,
+    paymentId: capturedPayment?.id || orderRec.paymentId || '',
     booking: orderRec.status === 'Paid' ? booking : null,
   });
 });
